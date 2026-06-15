@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>程式錯誤類型分析與除錯輔助系統</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="page">
+    <section class="hero">
+      <p class="eyebrow">Debug Helper</p>
+      <h1>程式錯誤類型分析與除錯輔助系統</h1>
+      <p class="intro">
+        上傳 C++ 或 Python 程式碼，輸入錯誤訊息，也可以補充程式目標。
+        系統會分析可能錯誤類型、原因、修改方向，並儲存案例供後續比對。
+      </p>
+    </section>
+
+    <section class="layout">
+      <form class="panel" method="post" enctype="multipart/form-data">
+        <h2>輸入資料</h2>
+        $error_html
+
+        <label>
+          程式碼檔案
+          <input type="file" name="code_file" accept=".cpp,.py" required>
+        </label>
+
+        <label>
+          錯誤訊息或 Online Judge 結果
+          <textarea name="error_message" rows="7" placeholder="例如：expected ';' before return，或 WA / RE / TLE" required></textarea>
+        </label>
+
+        <label>
+          程式目標與需求描述（非必填）
+          <textarea name="requirement" rows="7" placeholder="可貼上題目敘述、作業要求、輸入輸出格式、資料範圍、範例測資等"></textarea>
+        </label>
+
+        <button type="submit">開始分析</button>
+      </form>
+
+      <section class="panel result-panel">
+        <h2>分析結果</h2>
+        $result_html
+      </section>
+    </section>
+
+    <section class="panel">
+      <h2>最近儲存案例</h2>
+      $recent_html
+    </section>
+  </main>
+</body>
+</html>
