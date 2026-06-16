@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import sqlite3
+import ssl
+import urllib.error
+import urllib.request
 from datetime import datetime
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +19,11 @@ from urllib.parse import parse_qs
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE = BASE_DIR / "cases.db"
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
+AI_PROVIDER = os.environ.get("AI_PROVIDER", "local").lower()
+LOCAL_MODEL_URL = os.environ.get("LOCAL_MODEL_URL", "http://127.0.0.1:8000/analyze")
+DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "debug-helper-local")
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 
 def init_db() -> None:
@@ -31,10 +40,35 @@ def init_db() -> None:
                 error_message TEXT NOT NULL,
                 status TEXT NOT NULL,
                 categories TEXT NOT NULL,
-                summary TEXT NOT NULL
+                summary TEXT NOT NULL,
+                training_input_json TEXT NOT NULL DEFAULT '',
+                model_output_json TEXT NOT NULL DEFAULT '',
+                target_output_json TEXT NOT NULL DEFAULT '',
+                fixed_code TEXT NOT NULL DEFAULT '',
+                user_note TEXT NOT NULL DEFAULT '',
+                approved_for_training INTEGER NOT NULL DEFAULT 0
             )
             """
         )
+        ensure_training_columns(db)
+
+
+def ensure_training_columns(db: sqlite3.Connection) -> None:
+    columns = {
+        row[1]
+        for row in db.execute("PRAGMA table_info(cases)").fetchall()
+    }
+    migrations = {
+        "training_input_json": "ALTER TABLE cases ADD COLUMN training_input_json TEXT NOT NULL DEFAULT ''",
+        "model_output_json": "ALTER TABLE cases ADD COLUMN model_output_json TEXT NOT NULL DEFAULT ''",
+        "target_output_json": "ALTER TABLE cases ADD COLUMN target_output_json TEXT NOT NULL DEFAULT ''",
+        "fixed_code": "ALTER TABLE cases ADD COLUMN fixed_code TEXT NOT NULL DEFAULT ''",
+        "user_note": "ALTER TABLE cases ADD COLUMN user_note TEXT NOT NULL DEFAULT ''",
+        "approved_for_training": "ALTER TABLE cases ADD COLUMN approved_for_training INTEGER NOT NULL DEFAULT 0",
+    }
+    for column, sql in migrations.items():
+        if column not in columns:
+            db.execute(sql)
 
 
 def detect_language(filename: str) -> str | None:
@@ -50,12 +84,22 @@ def esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def add_result(results: list[dict], category: str, reason: str, suggestion: str, confidence: int) -> None:
-    results.append(
+def add_clue(
+    clues: list[dict],
+    clue_type: str,
+    evidence: str,
+    hypothesis: str,
+    check: str,
+    confidence: int,
+    location: str = "",
+) -> None:
+    clues.append(
         {
-            "category": category,
-            "reason": reason,
-            "suggestion": suggestion,
+            "type": clue_type,
+            "evidence": evidence,
+            "location": location,
+            "hypothesis": hypothesis,
+            "check": check,
             "confidence": max(1, min(confidence, 100)),
         }
     )
@@ -75,38 +119,51 @@ def line_hint(code: str, pattern: str, flags: int = 0) -> str:
     return ""
 
 
-def analyze_oj_result(error_message: str, requirement: str, results: list[dict]) -> None:
+def collect_common_clues(error_message: str, requirement: str, clues: list[dict]) -> None:
     text = f"{error_message}\n{requirement}".lower()
 
     if re.search(r"\bce\b|compile error|編譯錯誤", text):
-        add_result(
-            results,
-            "編譯錯誤",
-            "程式沒有通過編譯，常見原因包含語法錯誤、型別錯誤、缺少標頭檔或變數未宣告。",
-            "先從編譯器顯示的第一個錯誤開始檢查，因為後面的錯誤可能是連鎖反應。",
+        add_clue(
+            clues,
+            "compile_error",
+            "錯誤訊息或需求文字包含 CE / compile error / 編譯錯誤。",
+            "程式沒有通過編譯，可能與語法、型別、標頭檔或未宣告名稱有關。",
+            "請 AI 優先根據錯誤訊息中的第一個錯誤，檢查對應行與前一行。",
             86,
         )
 
     if re.search(r"\bre\b|runtime error|執行錯誤", text):
-        add_result(
-            results,
-            "執行錯誤",
-            "程式在執行時中斷，可能原因包含陣列越界、除以零、遞迴過深或非法記憶體存取。",
-            "檢查索引範圍、除法分母、遞迴終止條件，以及空資料或極端測資。",
+        add_clue(
+            clues,
+            "runtime_error",
+            "錯誤訊息或需求文字包含 RE / runtime error / 執行錯誤。",
+            "程式執行時中斷，可能與陣列越界、除以零、遞迴過深或非法記憶體存取有關。",
+            "請 AI 優先檢查索引範圍、除法分母、遞迴終止條件，以及空資料或極端測資。",
             84,
         )
 
     if re.search(r"\btle\b|time limit|超時", text):
-        add_result(
-            results,
-            "無限迴圈或效率不足",
-            "程式執行時間過長，可能是迴圈沒有結束，也可能是演算法複雜度太高。",
-            "先確認迴圈條件會改變，再依照資料範圍評估是否需要更有效率的做法。",
+        add_clue(
+            clues,
+            "time_limit",
+            "錯誤訊息或需求文字包含 TLE / time limit / 超時。",
+            "程式執行時間過長，可能是迴圈沒有結束或演算法複雜度太高。",
+            "請 AI 比對資料範圍與程式迴圈，判斷是無限迴圈還是需要更有效率的作法。",
             84,
         )
 
+    if is_wa_message(error_message):
+        add_clue(
+            clues,
+            "wrong_answer",
+            "錯誤訊息顯示 WA / wrong answer / 答案錯誤。",
+            "程式可以執行，但輸出與標準答案不一致；可能是邏輯、邊界、格式或輸入理解問題。",
+            "請 AI 不要只給通用建議，必須根據題目需求與程式碼指出最可疑的位置。",
+            58,
+        )
 
-def analyze_requirement(code: str, requirement: str, results: list[dict]) -> None:
+
+def collect_requirement_clues(language: str, code: str, requirement: str, clues: list[dict]) -> None:
     if not requirement.strip():
         return
 
@@ -116,279 +173,666 @@ def analyze_requirement(code: str, requirement: str, results: list[dict]) -> Non
     if re.search(r"多筆|多組|直到 eof|until eof|multiple", lower_requirement):
         handles_eof = re.search(r"while\s*\(\s*cin|while\s+.*input|sys\.stdin|while\s+getline", lower_code)
         if not handles_eof and lower_code.count("cin") <= 1 and lower_code.count("input(") <= 1:
-            add_result(
-                results,
-                "需求符合度問題",
-                "需求描述提到可能有多筆資料或讀到 EOF，但程式看起來只讀取一次輸入。",
-                "如果題目有多筆測資，C++ 可用 while (cin >> ...)；Python 可用 for line in sys.stdin 或依照題目給定的筆數迴圈。",
+            add_clue(
+                clues,
+                "multiple_cases",
+                "需求描述提到多筆資料、多組資料或讀到 EOF，但程式看起來只讀取一次輸入。",
+                "程式可能只處理第一筆測資，造成部分測資 WA。",
+                f"請 AI 檢查這份 {language} 程式是否應該使用迴圈讀入多筆資料。",
                 84,
             )
 
     if re.search(r"小數點|四捨五入|decimal|precision", lower_requirement):
         if not re.search(r"setprecision|printf|round|format|\.\d+f", lower_code):
-            add_result(
-                results,
-                "輸出格式錯誤",
-                "需求描述提到小數輸出格式，但程式沒有明顯設定輸出精度。",
-                "依照題目要求設定小數位數，例如 C++ 使用 fixed 與 setprecision，Python 使用格式化輸出。",
+            add_clue(
+                clues,
+                "decimal_format",
+                "需求描述提到小數、四捨五入、decimal 或 precision，但程式沒有明顯設定輸出精度。",
+                "輸出的小數位數或四捨五入方式可能不符合題目要求。",
+                "請 AI 檢查答案型別與輸出格式，必要時建議 fixed/setprecision 或格式化字串。",
                 82,
             )
 
     if re.search(r"資料範圍|constraint|10\^5|100000", lower_requirement):
-        if re.search(r"for\s*\([^)]*\).*for\s*\(", code, re.S) or re.search(r"for .+:\s*\n\s+for ", code):
-            add_result(
-                results,
-                "效率不足",
-                "需求描述中的資料範圍可能較大，而程式出現巢狀迴圈，可能導致超時。",
-                "根據資料範圍估計時間複雜度，必要時改用排序、雜湊表、前綴和等方法。",
+        has_cpp_nested_loop = re.search(r"for\s*\([^)]*\).*for\s*\(", code, re.S)
+        has_python_nested_loop = re.search(r"for .+:\s*\n\s+for ", code)
+        if has_cpp_nested_loop or has_python_nested_loop:
+            add_clue(
+                clues,
+                "complexity",
+                "需求描述出現較大資料範圍，且程式有巢狀迴圈。",
+                "時間複雜度可能過高，造成 TLE 或大型測資無法通過。",
+                "請 AI 根據題目需求估計複雜度，並指出可改用的資料結構或演算法方向。",
                 74,
             )
 
 
-def analyze_cpp(code: str, error_message: str, requirement: str, results: list[dict]) -> None:
+def collect_cpp_clues(code: str, error_message: str, requirement: str, clues: list[dict]) -> None:
     lower_error = error_message.lower()
     lower_code = code.lower()
 
     if "expected ';'" in lower_error or "expected initializer" in lower_error:
-        add_result(
-            results,
-            "語法錯誤",
-            "錯誤訊息顯示程式缺少必要符號，常見原因是前一行少寫分號或括號沒有配對。",
-            "檢查錯誤行與前一行，確認分號、小括號與大括號是否完整。",
+        add_clue(
+            clues,
+            "cpp_syntax",
+            "C++ 編譯錯誤訊息包含 expected ';' 或 expected initializer。",
+            "錯誤行或前一行可能少分號、括號不配對，或宣告語法不完整。",
+            "請 AI 根據錯誤訊息和程式碼附近行數指出最可能要補的符號。",
             92,
         )
 
     if "was not declared" in lower_error or "undeclared" in lower_error:
-        add_result(
-            results,
-            "變數未宣告",
-            "程式使用了尚未宣告的變數、函式，或名稱拼錯。",
-            "檢查錯誤訊息指出的名稱是否已宣告，並確認大小寫、拼字與作用範圍。",
+        add_clue(
+            clues,
+            "cpp_undeclared_name",
+            "C++ 編譯錯誤訊息包含 was not declared 或 undeclared。",
+            "程式可能使用了尚未宣告的變數、函式，或名稱拼錯。",
+            "請 AI 找出錯誤訊息指出的名稱，檢查宣告位置、大小寫、拼字與作用範圍。",
             92,
         )
 
     if "no match for" in lower_error or "cannot convert" in lower_error:
-        add_result(
-            results,
-            "型別錯誤",
+        add_clue(
+            clues,
+            "cpp_type_error",
+            "C++ 編譯錯誤訊息包含 no match for 或 cannot convert。",
             "程式可能把不相容的型別拿來運算、指定或當作函式參數。",
-            "檢查變數型別、函式回傳值與參數型別，必要時修改型別或加入明確轉型。",
+            "請 AI 檢查錯誤訊息附近的運算子、指定敘述或函式呼叫。",
             86,
         )
 
     if re.search(r"\[[^\]]+\]", code) and re.search(r"<=\s*\w+", code):
-        hint = line_hint(code, r"<=\s*\w+")
-        add_result(
-            results,
-            "陣列越界",
-            f"程式有使用陣列或字串索引，且迴圈條件出現 <=，可能多跑到超出範圍的位置。{hint}",
-            "若陣列長度為 n，通常索引是 0 到 n-1，請檢查是否應將 i <= n 改為 i < n。",
+        add_clue(
+            clues,
+            "index_bound",
+            "程式有使用陣列或字串索引，且迴圈條件出現 <=。",
+            "如果索引從 0 開始，迴圈可能多跑到超出範圍的位置。",
+            "請 AI 檢查該迴圈的索引範圍是否應從 <= 改成 <，但不要在不確定時武斷判定。",
             86,
+            line_hint(code, r"<=\s*\w+"),
         )
 
     if re.search(r"\bint\b", code) and re.search(r"10\^?9|1000000000|資料範圍|範圍", requirement):
-        hint = line_hint(code, r"\bint\b")
-        add_result(
-            results,
-            "整數溢位",
-            f"需求描述或程式中出現較大的資料範圍，而程式仍使用 int，可能無法存放計算結果。{hint}",
-            "檢查會累加、相乘或儲存大數的變數，必要時改用 long long。",
+        add_clue(
+            clues,
+            "integer_overflow",
+            "需求描述出現較大資料範圍，而 C++ 程式中使用 int。",
+            "累加、相乘或儲存大數時可能超過 int 範圍。",
+            "請 AI 檢查哪些變數會參與大數運算，必要時建議改成 long long。",
             82,
+            line_hint(code, r"\bint\b"),
         )
 
     if "while" in lower_code and not re.search(r"(break|\+\+|--|\+=|-=)", code):
-        add_result(
-            results,
-            "無限迴圈",
-            "程式中有 while 迴圈，但不明顯有更新條件或跳出迴圈的敘述。",
-            "確認 while 迴圈內是否會改變判斷條件，或在適當時機使用 break。",
+        add_clue(
+            clues,
+            "loop_progress",
+            "C++ 程式中有 while 迴圈，但沒有明顯的 break、遞增、遞減或累加更新。",
+            "while 條件可能不會改變，導致無限迴圈。",
+            "請 AI 檢查 while 迴圈內是否有改變判斷條件的敘述。",
             62,
         )
 
     if re.search(r"cout\s*<<\s*['\"]", code) and re.search(r"請輸入|輸入|answer|答案|output", lower_code):
-        hint = line_hint(code, r"cout\s*<<\s*['\"]")
-        add_result(
-            results,
-            "輸出格式錯誤",
-            f"程式可能輸出了題目沒有要求的提示文字，Online Judge 會把這些字也拿去比對。{hint}",
-            "把提示文字移除，只輸出題目要求的答案。例如不要輸出「請輸入：」或「答案是」。",
+        add_clue(
+            clues,
+            "output_format",
+            "C++ 程式中偵測到 cout 輸出疑似提示文字。",
+            "Online Judge 可能會因為多餘輸出而 WA。",
+            "請 AI 檢查該輸出是否為題目要求的一部分；若不是，建議移除。",
             88,
+            line_hint(code, r"cout\s*<<\s*['\"]"),
         )
 
     if re.search(r"if\s*\([^)]*[^=!<>]=[^=][^)]*\)", code):
-        hint = line_hint(code, r"if\s*\([^)]*[^=!<>]=[^=][^)]*\)")
-        add_result(
-            results,
-            "判斷式錯誤",
-            f"if 條件中疑似使用了指定運算子 =，這會把值塞進變數，而不是比較兩者是否相等。{hint}",
-            "如果你要比較是否相等，請使用 ==；只有在刻意賦值時才在條件中使用 =。",
+        add_clue(
+            clues,
+            "assignment_in_condition",
+            "C++ if 條件中疑似使用單一等號 =。",
+            "這可能是在條件中賦值，而不是比較是否相等。",
+            "請 AI 判斷該位置是否應使用 ==，或是否為刻意賦值。",
             84,
+            line_hint(code, r"if\s*\([^)]*[^=!<>]=[^=][^)]*\)"),
         )
 
     uninit_match = re.search(r"\b(?:int|long long|float|double)\s+([a-zA-Z_]\w*)\s*;", code)
     if uninit_match and re.search(rf"\b{re.escape(uninit_match.group(1))}\s*\+=", code):
-        hint = line_hint(code, rf"\b{re.escape(uninit_match.group(1))}\s*;")
-        add_result(
-            results,
-            "初始化錯誤",
-            f"變數 {uninit_match.group(1)} 宣告後沒有給初始值，後面又拿來累加，可能導致答案不固定。{hint}",
-            f"若 {uninit_match.group(1)} 是總和或計數器，宣告時先設成 0，例如 {uninit_match.group(1)} = 0。",
+        variable = uninit_match.group(1)
+        add_clue(
+            clues,
+            "uninitialized_accumulator",
+            f"C++ 變數 {variable} 宣告後沒有初始值，後面又使用 +=。",
+            "若該變數是總和或計數器，未初始化可能導致答案不固定。",
+            f"請 AI 檢查 {variable} 的用途，若是累加器，建議初始化為 0。",
             83,
+            line_hint(code, rf"\b{re.escape(variable)}\s*;"),
         )
 
     if re.search(r"平均|小數|除法|average|decimal", requirement.lower()) and re.search(r"\bint\b", code) and "/" in code:
-        hint = line_hint(code, r"/")
-        add_result(
-            results,
-            "整數除法錯誤",
-            f"需求可能需要小數結果，但 C++ 中兩個 int 相除會先做整數除法，小數部分會被捨去。{hint}",
-            "將其中一個數轉成 double，例如 1.0 * a / b，或把相關變數改成 double。",
+        add_clue(
+            clues,
+            "integer_division",
+            "需求可能需要小數結果，且 C++ 程式中使用 int 與除法。",
+            "兩個 int 相除會先做整數除法，小數部分可能被捨去。",
+            "請 AI 檢查除法運算是否應轉成 double，例如 1.0 * a / b。",
             80,
+            line_hint(code, r"/"),
         )
 
 
-def analyze_python(code: str, error_message: str, results: list[dict]) -> None:
+def collect_python_clues(code: str, error_message: str, requirement: str, clues: list[dict]) -> None:
     lower_error = error_message.lower()
     lower_code = code.lower()
 
     if "syntaxerror" in lower_error or "invalid syntax" in lower_error:
-        add_result(
-            results,
-            "語法錯誤",
-            "Python 回報語法錯誤，常見原因包含冒號、括號、引號或縮排不正確。",
-            "檢查錯誤行與前一行，特別注意 if、for、while、def 後面是否有冒號。",
+        add_clue(
+            clues,
+            "python_syntax",
+            "Python 錯誤訊息包含 SyntaxError 或 invalid syntax。",
+            "可能與冒號、括號、引號或縮排不正確有關。",
+            "請 AI 檢查錯誤行與前一行，尤其是 if、for、while、def 後方是否有冒號。",
             92,
         )
 
     if "nameerror" in lower_error or "is not defined" in lower_error:
-        add_result(
-            results,
-            "變數未宣告",
-            "程式使用了尚未定義的變數或函式，也可能是拼字或大小寫不一致。",
-            "確認錯誤訊息指出的名稱是否在使用前已賦值或定義。",
+        add_clue(
+            clues,
+            "python_name_error",
+            "Python 錯誤訊息包含 NameError 或 is not defined。",
+            "程式可能使用了尚未定義的變數或函式，也可能是拼字或大小寫不一致。",
+            "請 AI 找出錯誤訊息指出的名稱，檢查是否在使用前已賦值或定義。",
             91,
         )
 
     if "typeerror" in lower_error:
-        add_result(
-            results,
-            "型別錯誤",
+        add_clue(
+            clues,
+            "python_type_error",
+            "Python 錯誤訊息包含 TypeError。",
             "程式可能把不相容的資料型態拿來運算，或函式參數數量、型態不符合。",
-            "檢查 input 讀入後是否需要轉成 int 或 float，並確認函式呼叫方式正確。",
+            "請 AI 檢查 input 讀入後是否需要轉型，並確認函式呼叫方式正確。",
             88,
         )
 
     if "indexerror" in lower_error or "list index out of range" in lower_error:
-        add_result(
-            results,
-            "陣列越界",
-            "程式存取串列、字串或陣列時，索引超出了可用範圍。",
-            "檢查迴圈範圍與資料長度，確認索引是否介於 0 到 len(x)-1。",
+        add_clue(
+            clues,
+            "index_bound",
+            "Python 錯誤訊息包含 IndexError 或 list index out of range。",
+            "程式存取 list 或字串時，索引可能超出可用範圍。",
+            "請 AI 檢查迴圈範圍與資料長度，確認索引是否介於 0 到 len(x)-1。",
             90,
         )
 
     if "zerodivisionerror" in lower_error:
-        add_result(
-            results,
-            "除以零",
+        add_clue(
+            clues,
+            "zero_division",
+            "Python 錯誤訊息包含 ZeroDivisionError。",
             "程式執行除法或取餘數時，分母可能為 0。",
-            "在除法前加入判斷，確認分母不是 0，或依題目要求處理分母為 0 的情況。",
+            "請 AI 檢查分母來源，並判斷是否需要在除法前加入判斷。",
             92,
         )
 
     if re.search(r"while\s+true\s*:", lower_code) and "break" not in lower_code:
-        add_result(
-            results,
-            "無限迴圈",
-            "程式使用 while True，但沒有明顯的 break 條件。",
-            "確認迴圈內是否有在符合條件時 break，或改成明確的 while 條件。",
+        add_clue(
+            clues,
+            "loop_progress",
+            "Python 程式使用 while True，但沒有明顯的 break。",
+            "迴圈可能無法結束，造成 TLE 或程式卡住。",
+            "請 AI 檢查 while True 內是否有其他等價跳出機制；若沒有，建議補上 break 條件。",
             70,
         )
 
     if re.search(r"input\s*\(\s*['\"]", code):
-        hint = line_hint(code, r"input\s*\(\s*['\"]")
-        add_result(
-            results,
-            "輸出格式錯誤",
-            f"Python 的 input('提示文字') 會先輸出提示文字，Online Judge 通常會因此判定格式錯誤。{hint}",
-            "在 Online Judge 題目中請改成 input()，不要在括號內放提示文字。",
+        add_clue(
+            clues,
+            "output_format",
+            "Python input() 中包含提示文字。",
+            "Online Judge 會把提示文字也算進輸出，可能造成 WA。",
+            "請 AI 檢查是否應改成沒有提示文字的 input()。",
             88,
+            line_hint(code, r"input\s*\(\s*['\"]"),
         )
 
     if re.search(r"for\s+\w+\s+in\s+range\s*\([^)]*\+\s*1\s*\)", code) and re.search(r"\[[^\]]+\]", code):
-        hint = line_hint(code, r"range\s*\([^)]*\+\s*1\s*\)")
-        add_result(
-            results,
-            "陣列越界",
-            f"程式使用 range(... + 1) 搭配串列或字串索引，可能多跑一格。{hint}",
-            "若資料長度是 n，索引通常只到 n-1，請確認 range(n + 1) 是否應改成 range(n)。",
+        add_clue(
+            clues,
+            "index_bound",
+            "Python 程式使用 range(... + 1) 搭配串列或字串索引。",
+            "如果資料長度是 n，索引可能多跑到 n 而越界。",
+            "請 AI 檢查該 range 是否應改成 range(n)，但要根據題意判斷。",
             82,
+            line_hint(code, r"range\s*\([^)]*\+\s*1\s*\)"),
         )
 
     assign_match = re.search(r"^([a-zA-Z_]\w*)\s*=\s*0\s*$", code, re.M)
-    if assign_match and re.search(rf"\b{re.escape(assign_match.group(1))}\s*/\s*\w+", code) and re.search(r"小數|平均|average|decimal", code + error_message, re.I):
-        add_result(
-            results,
-            "小數格式錯誤",
-            "程式可能需要輸出小數，但目前沒有看到明確的格式化輸出。",
-            "若題目要求固定小數位數，可使用 f'{ans:.2f}' 這類格式化方式。",
+    if assign_match and re.search(rf"\b{re.escape(assign_match.group(1))}\s*/\s*\w+", code) and re.search(r"小數|平均|average|decimal", code + error_message + requirement, re.I):
+        add_clue(
+            clues,
+            "decimal_format",
+            "Python 程式可能需要輸出小數，但沒有看到明確格式化輸出。",
+            "若題目要求固定小數位數，直接 print 可能不符合格式。",
+            "請 AI 檢查題目要求的小數位數，必要時建議 f-string 格式化。",
             72,
         )
 
 
-def merge_results(results: list[dict]) -> list[dict]:
-    best: dict[str, dict] = {}
-    for item in results:
-        category = item["category"]
-        if category not in best or item["confidence"] > best[category]["confidence"]:
-            best[category] = item
-    return sorted(best.values(), key=lambda item: item["confidence"], reverse=True)
+def dedupe_clues(clues: list[dict], limit: int = 8) -> list[dict]:
+    seen = set()
+    unique = []
+
+    for clue in sorted(clues, key=lambda item: item["confidence"], reverse=True):
+        key = (clue["type"], clue["location"], clue["evidence"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(clue)
+
+    return unique[:limit]
+
+
+def collect_rule_clues(language: str, code: str, error_message: str, requirement: str) -> list[dict]:
+    clues: list[dict] = []
+
+    collect_common_clues(error_message, requirement, clues)
+    collect_requirement_clues(language, code, requirement, clues)
+
+    if language == "C++":
+        collect_cpp_clues(code, error_message, requirement, clues)
+    elif language == "Python":
+        collect_python_clues(code, error_message, requirement, clues)
+
+    return dedupe_clues(clues)
+
+
+def normalize_ai_results(raw_items: object) -> list[dict]:
+    if not isinstance(raw_items, list):
+        return []
+
+    results = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        results.append(
+            {
+                "category": str(item.get("category") or "AI 分析"),
+                "summary": str(item.get("summary") or item.get("reason") or "AI 已產生一項分析結果。"),
+                "suspicious_location": str(item.get("suspicious_location") or ""),
+                "reason": str(item.get("reason") or item.get("summary") or ""),
+                "suggestion": str(item.get("suggestion") or ""),
+                "test_case": str(item.get("test_case") or ""),
+                "confidence": max(1, min(int(item.get("confidence") or 50), 100)),
+            }
+        )
+    return results
+
+
+def user_facing_clue(clue: dict) -> dict | None:
+    clue_type = clue["type"]
+    if clue_type == "wrong_answer":
+        return None
+
+    suggestions = {
+        "output_format": "檢查程式是否多輸出提示文字或題目沒有要求的內容；Online Judge 通常只接受完全相同的輸出。",
+        "multiple_cases": "確認題目是否有多筆測資；如果有，程式需要用迴圈讀到 EOF 或依照題目給定的筆數處理。",
+        "decimal_format": "確認題目要求的小數位數與四捨五入方式，並使用固定格式輸出。",
+        "complexity": "根據資料範圍估計時間複雜度；若資料量大，巢狀迴圈可能需要改成排序、雜湊表或前綴和等方法。",
+        "index_bound": "檢查陣列、字串或 list 的索引範圍，特別是是否多跑到 n 或少處理最後一格。",
+        "integer_overflow": "檢查會累加或相乘的變數，C++ 中可能需要使用 long long。",
+        "integer_division": "如果題目需要小數，檢查 C++ 除法是否被 int / int 截掉小數。",
+        "assignment_in_condition": "檢查 if 條件中的單一等號是否應改成 ==。",
+        "uninitialized_accumulator": "檢查累加器或計數器是否有初始化為 0。",
+        "loop_progress": "檢查迴圈內是否真的會改變條件或跳出，避免無限迴圈。",
+        "compile_error": "先看編譯器回報的第一個錯誤，通常後面的錯誤可能是連鎖反應。",
+        "runtime_error": "檢查索引越界、除以零、遞迴終止條件和空資料。",
+        "time_limit": "確認是無限迴圈還是演算法複雜度太高，並用最大資料範圍估算執行時間。",
+        "cpp_syntax": "檢查錯誤行和前一行是否少分號、括號或宣告語法不完整。",
+        "cpp_undeclared_name": "檢查變數或函式是否拼錯、大小寫不同，或超出作用範圍。",
+        "cpp_type_error": "檢查運算、指定或函式呼叫的型別是否相容。",
+        "python_syntax": "檢查錯誤行和前一行，特別是冒號、括號、引號和縮排。",
+        "python_name_error": "檢查變數或函式是否在使用前已經定義。",
+        "python_type_error": "檢查 input() 讀入後是否需要轉成 int 或 float。",
+        "zero_division": "檢查除法或取餘數的分母是否可能為 0。",
+    }
+
+    return {
+        "category": "規則初篩：" + clue_type,
+        "summary": clue["hypothesis"],
+        "suspicious_location": clue["location"],
+        "reason": clue["evidence"],
+        "suggestion": suggestions.get(clue_type, "這只是初步線索，仍需要搭配題目需求與測資確認。"),
+        "test_case": "請用最小測資確認這個線索是否真的會影響輸出結果。",
+        "confidence": clue["confidence"],
+    }
+
+
+def fallback_from_clues(rule_clues: list[dict], message: str) -> list[dict]:
+    results = [
+        {
+            "category": "目前分析狀態",
+            "summary": "模型尚未產生可用分析，本次提交已先存入資料庫。",
+            "suspicious_location": "尚未由模型判斷",
+            "reason": message,
+            "suggestion": "這筆資料可以先作為訓練候選資料；之後請在資料庫補上正確的 target_output_json，再標記 approved_for_training = 1。",
+            "test_case": "若要補成高品質訓練資料，建議同時保留題目敘述、範例輸入輸出、實際輸出與標準答案差異。",
+            "confidence": 30,
+        }
+    ]
+
+    useful_clues = [
+        item
+        for item in (user_facing_clue(clue) for clue in rule_clues)
+        if item is not None
+    ]
+    return results + useful_clues[:2]
+
+
+def serialize_similar_cases(rows: list[sqlite3.Row]) -> list[dict]:
+    return [
+        {
+            "id": row["id"],
+            "language": row["language"],
+            "requirement": row["requirement"][:500],
+            "error_message": row["error_message"][:500],
+            "categories": row["categories"],
+            "summary": row["summary"],
+        }
+        for row in rows
+    ]
+
+
+def extract_response_text(data: dict) -> str:
+    if isinstance(data.get("output_text"), str):
+        return data["output_text"]
+
+    texts = []
+    for item in data.get("output", []):
+        for content in item.get("content", []):
+            if isinstance(content.get("text"), str):
+                texts.append(content["text"])
+    return "\n".join(texts)
+
+
+def build_ai_payload(
+    language: str,
+    code: str,
+    error_message: str,
+    requirement: str,
+    rule_clues: list[dict],
+    similar_cases: list[sqlite3.Row],
+) -> dict:
+    numbered_code = "\n".join(
+        f"{line_no:>4}: {line}"
+        for line_no, line in enumerate(code[:12000].splitlines(), 1)
+    )
+    return {
+        "language": language,
+        "requirement": requirement.strip() or "使用者未提供程式目標與需求描述。",
+        "error_message": error_message,
+        "numbered_code": numbered_code,
+        "rule_clues": rule_clues,
+        "similar_cases": serialize_similar_cases(similar_cases),
+    }
+
+
+def result_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "results": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "category": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "suspicious_location": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "suggestion": {"type": "string"},
+                        "test_case": {"type": "string"},
+                        "confidence": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                    "required": [
+                        "category",
+                        "summary",
+                        "suspicious_location",
+                        "reason",
+                        "suggestion",
+                        "test_case",
+                        "confidence",
+                    ],
+                },
+            }
+        },
+        "required": ["results"],
+    }
+
+
+def build_model_prompt(prompt_data: dict) -> str:
+    return (
+        "你是一位高中程式課助教，專門協助初學者除錯 C++ 與 Python。\n"
+        "請根據程式碼、錯誤訊息、需求描述、規則式線索與相似案例，找出最可能出錯的位置與具體修正方向。\n"
+        "rule_clues 只是可能線索，不一定正確；請把它當參考，不要直接照抄。\n"
+        "請使用繁體中文，語氣清楚直接。不要執行程式，也不要聲稱你已實際測試。\n"
+        "如果是 WA，不要回答「答案與標準答案不同」這種空話。\n"
+        "請只輸出 JSON，格式如下：\n"
+        '{"results":[{"category":"...","summary":"...","suspicious_location":"...",'
+        '"reason":"...","suggestion":"...","test_case":"...","confidence":80}]}\n\n'
+        "除錯資料：\n"
+        + json.dumps(prompt_data, ensure_ascii=False, indent=2)
+    )
+
+
+def parse_provider_response(data: object) -> list[dict]:
+    if isinstance(data, dict):
+        if "results" in data:
+            return normalize_ai_results(data.get("results"))
+        if "output_text" in data:
+            try:
+                parsed = json.loads(str(data["output_text"]))
+                return normalize_ai_results(parsed.get("results"))
+            except (json.JSONDecodeError, AttributeError):
+                return []
+    return []
+
+
+def extract_json_from_text(text: str) -> dict:
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return {}
+
+    try:
+        return json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+
+
+def ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 60) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **(headers or {})},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def http_error_message(error: urllib.error.HTTPError) -> str:
+    try:
+        body = error.read().decode("utf-8", errors="replace")
+    except Exception:
+        body = ""
+    body = body.strip()
+    if len(body) > 500:
+        body = body[:500] + "..."
+    if body:
+        return f"HTTP {error.code}: {body}"
+    return f"HTTP {error.code}: {error.reason}"
+
+
+def analyze_with_local_model(prompt_data: dict, rule_clues: list[dict]) -> list[dict]:
+    payload = {
+        "model": DEFAULT_AI_MODEL,
+        "prompt": build_model_prompt(prompt_data),
+        "input": prompt_data,
+        "schema": result_schema(),
+    }
+    try:
+        data = post_json(LOCAL_MODEL_URL, payload)
+        results = parse_provider_response(data)
+        if results:
+            return results
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, KeyError):
+        pass
+
+    return fallback_from_clues(rule_clues, "本地模型服務尚未啟動或回傳格式不正確，因此目前只完成資料收集與規則初篩。")
+
+
+def extract_gemini_text(data: dict) -> str:
+    parts = (
+        data.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [])
+    )
+    return "\n".join(
+        part.get("text", "")
+        for part in parts
+        if isinstance(part, dict)
+    )
+
+
+def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict]) -> list[dict]:
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key:
+        return fallback_from_clues(rule_clues, "Gemini 版本尚未設定 API key，因此目前只完成資料收集與規則初篩。")
+
+    url = f"{GEMINI_API_URL}/{GEMINI_MODEL}:generateContent?key={api_key}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {"text": build_model_prompt(prompt_data)}
+                ]
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.2,
+        },
+    }
+
+    try:
+        data = post_json(url, payload, timeout=60)
+        raw_text = extract_gemini_text(data)
+        parsed = extract_json_from_text(raw_text)
+        results = normalize_ai_results(parsed.get("results"))
+        if results:
+            return results
+        snippet = raw_text.strip().replace("\n", " ")
+        if len(snippet) > 220:
+            snippet = snippet[:220] + "..."
+        if snippet:
+            return fallback_from_clues(rule_clues, f"Gemini 有回覆，但格式不是 results JSON。回覆開頭：{snippet}")
+    except urllib.error.HTTPError as exc:
+        return fallback_from_clues(rule_clues, f"Gemini API 呼叫失敗：{http_error_message(exc)}")
+    except urllib.error.URLError as exc:
+        return fallback_from_clues(rule_clues, f"Gemini 連線失敗：{exc.reason}")
+    except (TimeoutError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        return fallback_from_clues(rule_clues, f"Gemini 回覆解析失敗：{exc.__class__.__name__}")
+
+    return fallback_from_clues(rule_clues, "Gemini 沒有回傳文字內容，因此目前只完成資料收集與規則初篩。")
+
+
+def analyze_with_ai(
+    language: str,
+    code: str,
+    error_message: str,
+    requirement: str,
+    rule_clues: list[dict],
+    similar_cases: list[sqlite3.Row],
+) -> list[dict]:
+    prompt_data = build_ai_payload(
+        language,
+        code,
+        error_message,
+        requirement,
+        rule_clues,
+        similar_cases,
+    )
+
+    if AI_PROVIDER == "local":
+        return analyze_with_local_model(prompt_data, rule_clues)
+    if AI_PROVIDER == "gemini":
+        return analyze_with_gemini(prompt_data, rule_clues)
+
+    return fallback_from_clues(rule_clues, f"AI_PROVIDER={AI_PROVIDER} 無法辨識；目前支援 local 或 gemini。")
 
 
 def analyze_code(language: str, code: str, error_message: str, requirement: str) -> list[dict]:
-    results: list[dict] = []
-    analyze_oj_result(error_message, requirement, results)
-    analyze_requirement(code, requirement, results)
+    rule_clues = collect_rule_clues(language, code, error_message, requirement)
+    similar_cases = find_similar_cases(error_message, requirement, code)
 
-    if language == "C++":
-        analyze_cpp(code, error_message, requirement, results)
-    elif language == "Python":
-        analyze_python(code, error_message, results)
+    return analyze_with_ai(
+        language=language,
+        code=code,
+        error_message=error_message,
+        requirement=requirement,
+        rule_clues=rule_clues,
+        similar_cases=similar_cases,
+    )
 
-    if is_wa_message(error_message) and not results:
-        add_result(
-            results,
-            "WA 線索不足",
-            "目前只知道 Online Judge 回傳 WA，但程式碼中沒有掃到明顯的格式、邊界、型別或迴圈線索。",
-            "建議補上題目敘述、輸入輸出格式、資料範圍和一組你覺得應該正確但輸出錯誤的測資，系統才能進一步判斷是哪一類問題。",
-            40,
-        )
 
-    if not results:
-        add_result(
-            results,
-            "尚未能完整判斷",
-            "目前錯誤訊息與程式碼特徵沒有符合已建立的規則。",
-            "建議補充完整錯誤訊息、程式目標、輸入輸出格式與範例測資，並檢查錯誤發生前後的程式區塊。",
-            35,
-        )
-
-    return merge_results(results)
+def build_training_input_json(language: str, code: str, error_message: str, requirement: str) -> str:
+    rule_clues = collect_rule_clues(language, code, error_message, requirement)
+    payload = {
+        "language": language,
+        "requirement": requirement,
+        "error_message": error_message,
+        "code": code,
+        "rule_clues": rule_clues,
+    }
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def save_case(filename: str, language: str, requirement: str, code: str, error_message: str, results: list[dict]) -> None:
     categories = "、".join(item["category"] for item in results)
-    status = "待確認" if results[0]["category"] == "尚未能完整判斷" else "已分析"
-    summary = results[0]["reason"]
+    status = "待確認" if results[0]["confidence"] < 50 else "已分析"
+    summary = results[0].get("summary") or results[0].get("reason") or "已產生分析結果"
+    training_input_json = build_training_input_json(language, code, error_message, requirement)
+    has_model_output = results[0].get("category") != "目前分析狀態"
+    model_output_json = json.dumps({"results": results}, ensure_ascii=False) if has_model_output else ""
 
     with sqlite3.connect(DATABASE) as db:
         db.execute(
             """
             INSERT INTO cases (
                 created_at, filename, language, requirement, code,
-                error_message, status, categories, summary
+                error_message, status, categories, summary,
+                training_input_json, model_output_json
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -400,6 +844,8 @@ def save_case(filename: str, language: str, requirement: str, code: str, error_m
                 status,
                 categories,
                 summary,
+                training_input_json,
+                model_output_json,
             ),
         )
 
@@ -480,8 +926,11 @@ def build_results_html(results: list[dict]) -> str:
             <h3>{esc(item["category"])}</h3>
             <span>{esc(item["confidence"])}%</span>
           </div>
-          <p><strong>可能原因：</strong>{esc(item["reason"])}</p>
-          <p><strong>建議修改：</strong>{esc(item["suggestion"])}</p>
+          <p><strong>重點摘要：</strong>{esc(item.get("summary", ""))}</p>
+          <p><strong>可疑位置：</strong>{esc(item.get("suspicious_location", "") or "AI 未指定明確行數")}</p>
+          <p><strong>判斷原因：</strong>{esc(item.get("reason", ""))}</p>
+          <p><strong>建議修改：</strong>{esc(item.get("suggestion", ""))}</p>
+          <p><strong>測試方法：</strong>{esc(item.get("test_case", ""))}</p>
         </article>
         """
         for item in results

@@ -17,8 +17,14 @@ code-debug-helper/
 - `cases.db`：執行後自動產生的 SQLite 資料庫
 
 ## 執行方式
+自訓模型版本：
 ```bash
-python app.py
+python app_local.py
+```
+Gemini 版本：
+```bash
+export GEMINI_API_KEY="你的 Gemini key"
+python app_gemini.py
 ```
 接著開啟瀏覽器進入 http://127.0.0.1:5000
 
