@@ -18,10 +18,14 @@ from urllib.parse import parse_qs
 
 
 BASE_DIR = Path(__file__).resolve().parent
-DATABASE = BASE_DIR / "cases.db"
+DATABASE = Path(os.environ.get("DATABASE_PATH", str(BASE_DIR / "cases.db")))
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
 SOURCES_TEMPLATE_PATH = BASE_DIR / "templates" / "sources.html"
-LOCAL_MODEL_URL = os.environ.get("LOCAL_MODEL_URL", "http://127.0.0.1:8001/analyze")
+LOCAL_MODEL_URL = (
+    os.environ.get("LOCAL_MODEL_URL")
+    or os.environ.get("MODEL_API_URL")
+    or "http://127.0.0.1:8001/analyze"
+)
 LOCAL_MODEL_TIMEOUT = int(os.environ.get("LOCAL_MODEL_TIMEOUT", "180"))
 DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "debug-helper-local")
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -808,9 +812,7 @@ def http_error_message(error: urllib.error.HTTPError) -> str:
 def analyze_with_local_model(prompt_data: dict, rule_clues: list[dict]) -> list[dict]:
     payload = {
         "model": DEFAULT_AI_MODEL,
-        "prompt": build_model_prompt(prompt_data),
         "input": prompt_data,
-        "schema": result_schema(),
     }
     try:
         data = post_json(LOCAL_MODEL_URL, payload, timeout=LOCAL_MODEL_TIMEOUT)

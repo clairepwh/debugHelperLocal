@@ -1,9 +1,23 @@
-cases.db
+.DS_Store
 __pycache__/
+*.pyc
 .venv/
+.env
 
+cases.*
+*.db
+
+cf_cookie.txt
+*.cookie
+*.headers
+*.curl
+.cf_browser_profile/
+
+model/output/
 output/
-output_/
+output_v*/
+output_field_value*/
+*.safetensors
 *.bin
 *.pt
 

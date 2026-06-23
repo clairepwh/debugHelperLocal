@@ -157,23 +157,23 @@ CONFIDENCE
 ```text
 debug-helper/
 ├── app.py
+├── requirements.txt
 ├── cases.db
 ├── static/
-│   ├── style.css
-│   └── script.js
+│   └── style.css
 ├── templates/
 │   ├── index.html
 │   └── sources.html
 ├── model/
+│   ├── output/
+│   ├── serve_model.py
 │   ├── train_colab.py
 │   ├── train_field_value_colab.py
-│   ├── serve_model.py
-│   ├── evaluate_model.py
-│   ├── requirements-train.txt
+│   ├── export_train.py
+│   ├── export_field_value_train.py
 │   ├── requirements-serve.txt
-│   └── *.jsonl
-├── output/
-├── cf_debug_dataset_tools.py
+│   └── requirements-train.txt
+├── cf_debug_dataset_tools_v12.py
 ├── README.md
 └── .gitignore
 ```
@@ -348,7 +348,41 @@ pip install -r model/requirements-serve.txt
 
 ---
 
-### 3. 啟動主系統
+### 3. 啟動本地模型服務
+
+若要使用本地 AI 模型，需另外啟動模型服務。主系統會透過 HTTP API 呼叫此模型服務取得 AI 分析結果。
+
+macOS / Linux：
+
+```bash
+export ADAPTER_PATH="/path/to/output"
+python3 -m uvicorn model.serve_model:app --host 127.0.0.1 --port 8001
+```
+
+Windows PowerShell：
+
+```powershell
+$env:ADAPTER_PATH="C:\path\to\output"
+python -m uvicorn model.serve_model:app --host 127.0.0.1 --port 8001
+```
+
+預設模型服務位置：
+
+```text
+http://127.0.0.1:8001
+```
+
+可先用以下網址確認模型服務是否成功啟動：
+
+```text
+http://127.0.0.1:8001/health
+```
+
+若 `/health` 顯示 `adapter_root_exists` 為 `false`，或 `adapter_config_count` 為 `0`，代表 `ADAPTER_PATH` 指到錯誤的資料夾。此時應將 `ADAPTER_PATH` 改成含有 `adapter_config.json` 的 LoRA adapter 資料夾，或改成包含 `checkpoint-*` 的模型輸出資料夾。
+
+---
+
+### 4. 啟動主系統
 
 ```bash
 python app.py
@@ -357,21 +391,6 @@ python app.py
 啟動後可在瀏覽器開啟本機網址。
 ```text
 http://127.0.0.1:5000
-```
-
----
-
-### 4. 啟動本地模型服務
-
-若要使用本地 AI 模型，需另外啟動模型服務，主系統會呼叫此模型服務取得 AI 分析結果。
-
-```bash
-python -m uvicorn model.serve_model:app --host 127.0.0.1 --port 8001
-```
-
-預設模型服務位置：
-```text
-http://127.0.0.1:8001
 ```
 
 ---
@@ -486,16 +505,41 @@ python cf_debug_dataset_tools.py to-jsonl \
 可依實際需求設定：
 
 ```text
+LOCAL_MODEL_URL=http://127.0.0.1:8001/analyze
 MODEL_API_URL=http://127.0.0.1:8001/analyze
-GEMINI_API_KEY=
 DATABASE_PATH=cases.db
+BASE_MODEL=Qwen/Qwen2.5-Coder-0.5B-Instruct
+ADAPTER_PATH=/path/to/output
 ```
 
 其中：
 
-* `MODEL_API_URL`：本地模型或外部模型服務網址
-* `GEMINI_API_KEY`：若使用 Gemini API，可填入 API key
-* `DATABASE_PATH`：SQLite 資料庫位置
+* LOCAL_MODEL_URL / MODEL_API_URL：主系統呼叫模型服務的位置
+* DATABASE_PATH：SQLite 資料庫位置
+* BASE_MODEL：Hugging Face base model 名稱
+* ADAPTER_PATH：LoRA adapter 位置
+
+---
+
+## 模型訓練
+
+field-value 模型訓練使用：
+
+model/train_field_value_colab.py
+常用設定：
+
+```text
+BASE_MODEL=Qwen/Qwen2.5-Coder-0.5B-Instruct
+DATA_PATH=/content/drive/MyDrive/debug-helper/field_value_train_guided_v1.jsonl
+OUTPUT_DIR=/content/drive/MyDrive/debug-helper/output_field_value_guided_from_diverse
+RESUME_ADAPTER=/content/drive/MyDrive/debug-helper/output_field_value_diverse_from_v2
+NUM_EPOCHS=1
+LEARNING_RATE=1e-5
+GRADIENT_ACCUMULATION_STEPS=16
+MAX_LENGTH=1536
+```
+
+舊版 model/train_colab.py 是直接 JSON 輸出模型的訓練腳本，目前保留作為歷史版本，不是主要使用的訓練方式。
 
 ---
 
@@ -595,10 +639,3 @@ python cf_debug_dataset_tools.py debug-source \
 * Codeforces submissions 爬蟲工具
 * Excel 轉 JSONL 工具
 * 多版本模型實驗
-
-仍需持續改善：
-* 模型輸出穩定度
-* Wrong Answer 的具體定位能力
-* 測試資料品質
-* 大量真實案例補標
-* 模型 server 與前端正式整合
