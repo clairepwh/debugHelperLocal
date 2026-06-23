@@ -4,40 +4,110 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>程式錯誤類型分析與除錯輔助系統</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=20260617">
 </head>
 <body>
   <main class="page">
-    <section class="hero">
-      <p class="eyebrow">Debug Helper</p>
-      <h1>程式錯誤類型分析與除錯輔助系統</h1>
-      <p class="intro">
-        上傳 C++ 或 Python 程式碼，輸入錯誤訊息，也可以補充程式目標。
-        系統會分析可能錯誤類型、原因、修改方向，並儲存案例供後續比對。
-      </p>
-    </section>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Debug Helper</p>
+        <h1>程式錯誤類型分析與除錯輔助系統</h1>
+      </div>
+      <nav class="top-actions" aria-label="主要操作">
+        <a class="nav-link" href="/sources">資料來源</a>
+        <label class="compact-select" for="paletteSelect">
+          色系
+          <select id="paletteSelect">
+            <option value="blue">藍紫</option>
+            <option value="green">綠色</option>
+            <option value="rose">玫瑰</option>
+            <option value="amber">琥珀</option>
+          </select>
+        </label>
+        <button class="theme-toggle" type="button" id="themeToggle" aria-label="切換深色或淺色模式">深色模式</button>
+      </nav>
+    </header>
 
     <section class="layout">
-      <form class="panel" method="post" enctype="multipart/form-data">
+      <form class="panel input-panel" method="post" enctype="multipart/form-data">
         <h2>輸入資料</h2>
         $error_html
 
-        <label>
-          程式碼檔案
-          <input type="file" name="code_file" accept=".cpp,.py" required>
+        <section class="form-block">
+          <h3>模型來源</h3>
+          <div class="segmented">
+            <label>
+              <input type="radio" name="model_source" value="local" $local_checked>
+              <span>使用我訓練的模型</span>
+            </label>
+            <label>
+              <input type="radio" name="model_source" value="api" $api_checked>
+              <span>使用自己的 API key</span>
+            </label>
+          </div>
+
+          <div class="api-options" id="apiOptions">
+            <div class="inline-fields two">
+              <label for="api_provider">
+                API 供應商
+                <select id="api_provider" name="api_provider">
+                  <option value="gemini" $gemini_selected>Google Gemini</option>
+                  <option value="claude" $claude_selected>Anthropic Claude</option>
+                </select>
+              </label>
+              <label for="api_model">
+                模型名稱（可留空）
+                <input id="api_model" type="text" name="api_model" value="$api_model" placeholder="例如 gemini-2.5-flash">
+              </label>
+            </div>
+            <label for="api_key">
+              API key（只用於本次分析，不會回填）
+              <input id="api_key" type="password" name="api_key" autocomplete="off" placeholder="貼上自己的 API key">
+            </label>
+          </div>
+        </section>
+
+        <div class="field-group">
+          <label for="code_file">程式碼檔案</label>
+          <input id="code_file" type="file" name="code_file" accept=".cpp,.py">
+        </div>
+
+        <div class="divider"><span>或直接輸入程式碼</span></div>
+
+        <div class="inline-fields">
+          <label for="code_language">
+            語言
+            <select id="code_language" name="code_language">
+              <option value="C++" $cpp_selected>C++</option>
+              <option value="Python" $python_selected>Python</option>
+            </select>
+          </label>
+        </div>
+
+        <label for="code_text">
+          程式碼
+          <div class="code-editor">
+            <pre class="code-highlight" id="codeHighlight" aria-hidden="true"></pre>
+            <textarea id="code_text" class="code-input" name="code_text" rows="12" spellcheck="false" placeholder="#include <iostream>
+using namespace std;
+
+int main() {
+    cout << &quot;hello&quot;;
+}">$code_text</textarea>
+          </div>
         </label>
 
-        <label>
+        <label for="error_message">
           錯誤訊息或 Online Judge 結果
-          <textarea name="error_message" rows="7" placeholder="例如：expected ';' before return，或 WA / RE / TLE" required></textarea>
+          <textarea id="error_message" name="error_message" rows="5" placeholder="例如：WA / RE / TLE / Compile Error" required>$error_message</textarea>
         </label>
 
-        <label>
+        <label for="requirement">
           程式目標與需求描述（非必填）
-          <textarea name="requirement" rows="7" placeholder="可貼上題目敘述、作業要求、輸入輸出格式、資料範圍、範例測資等"></textarea>
+          <textarea id="requirement" name="requirement" rows="6" placeholder="可貼上題目敘述、輸入輸出格式、資料範圍、範例測資等">$requirement</textarea>
         </label>
 
-        <button type="submit">開始分析</button>
+        <button class="submit" type="submit">開始分析</button>
       </form>
 
       <section class="panel result-panel">
@@ -51,5 +121,132 @@
       $recent_html
     </section>
   </main>
+
+  <script>
+    const root = document.documentElement;
+    const button = document.getElementById("themeToggle");
+    const paletteSelect = document.getElementById("paletteSelect");
+    const savedTheme = localStorage.getItem("debug-helper-theme");
+    const savedPalette = localStorage.getItem("debug-helper-palette");
+    const preferredDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+
+    function applyTheme(theme) {
+      root.dataset.theme = theme;
+      button.textContent = theme === "dark" ? "淺色模式" : "深色模式";
+      localStorage.setItem("debug-helper-theme", theme);
+    }
+
+    function applyPalette(palette) {
+      root.dataset.palette = palette;
+      paletteSelect.value = palette;
+      localStorage.setItem("debug-helper-palette", palette);
+    }
+
+    applyTheme(savedTheme || (preferredDark ? "dark" : "light"));
+    applyPalette(savedPalette || "blue");
+
+    button.addEventListener("click", () => {
+      applyTheme(root.dataset.theme === "dark" ? "light" : "dark");
+    });
+    paletteSelect.addEventListener("change", () => applyPalette(paletteSelect.value));
+
+    const modelSourceInputs = [...document.querySelectorAll('input[name="model_source"]')];
+    const apiOptions = document.getElementById("apiOptions");
+
+    function syncModelOptions() {
+      const selected = modelSourceInputs.find((input) => input.checked)?.value || "local";
+      apiOptions.hidden = selected !== "api";
+    }
+
+    modelSourceInputs.forEach((input) => input.addEventListener("change", syncModelOptions));
+    syncModelOptions();
+
+    const codeInput = document.getElementById("code_text");
+    const codeHighlight = document.getElementById("codeHighlight");
+    const languageSelect = document.getElementById("code_language");
+
+    const cppKeywords = new Set([
+      "alignas", "alignof", "auto", "bool", "break", "case", "catch", "char", "class", "const",
+      "constexpr", "continue", "default", "delete", "do", "double", "else", "enum", "explicit",
+      "extern", "false", "float", "for", "friend", "if", "inline", "int", "long", "namespace",
+      "new", "nullptr", "private", "protected", "public", "return", "short", "signed", "sizeof",
+      "static", "struct", "switch", "template", "this", "throw", "true", "try", "typedef",
+      "typename", "using", "void", "while", "vector", "string", "cin", "cout", "endl"
+    ]);
+
+    const pythonKeywords = new Set([
+      "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+      "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is",
+      "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try",
+      "while", "with", "yield", "print", "input", "int", "float", "str", "list", "map", "range",
+      "len", "sum", "append"
+    ]);
+
+    function escapeHtml(value) {
+      return value
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
+    }
+
+    function wrapToken(token, language) {
+      if (/^\/\/.*|^#.*|^\/\*[\s\S]*?\*\/$/.test(token)) return `<span class="tok-comment">${escapeHtml(token)}</span>`;
+      if (/^(['"]).*\1$/.test(token)) return `<span class="tok-string">${escapeHtml(token)}</span>`;
+      if (/^\d+(\.\d+)?$/.test(token)) return `<span class="tok-number">${escapeHtml(token)}</span>`;
+      const keywords = language === "Python" ? pythonKeywords : cppKeywords;
+      if (keywords.has(token)) return `<span class="tok-keyword">${escapeHtml(token)}</span>`;
+      return escapeHtml(token);
+    }
+
+    function highlightCode(source, language) {
+      const tokenPattern = language === "Python"
+        ? /(#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b)/g
+        : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b|#\s*\w+)/g;
+      let html = "";
+      let lastIndex = 0;
+      for (const match of source.matchAll(tokenPattern)) {
+        html += escapeHtml(source.slice(lastIndex, match.index));
+        html += wrapToken(match[0], language);
+        lastIndex = match.index + match[0].length;
+      }
+      html += escapeHtml(source.slice(lastIndex));
+      return html;
+    }
+
+    function syncHighlight() {
+      const code = codeInput.value || " ";
+      codeHighlight.innerHTML = highlightCode(code, languageSelect.value);
+      codeHighlight.scrollTop = codeInput.scrollTop;
+      codeHighlight.scrollLeft = codeInput.scrollLeft;
+    }
+
+    codeInput.addEventListener("keydown", (event) => {
+      const start = codeInput.selectionStart;
+      const end = codeInput.selectionEnd;
+      if (event.key === "Tab") {
+        event.preventDefault();
+        codeInput.value = codeInput.value.slice(0, start) + "    " + codeInput.value.slice(end);
+        codeInput.selectionStart = codeInput.selectionEnd = start + 4;
+        syncHighlight();
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        const beforeCursor = codeInput.value.slice(0, start);
+        const lineStart = beforeCursor.lastIndexOf("\n") + 1;
+        const currentLine = beforeCursor.slice(lineStart);
+        const indent = (currentLine.match(/^\s*/) || [""])[0];
+        const extraIndent = /(\{|\:)\s*(\/\/.*|#.*)?$/.test(currentLine) ? "    " : "";
+        const insert = "\n" + indent + extraIndent;
+        codeInput.value = codeInput.value.slice(0, start) + insert + codeInput.value.slice(end);
+        codeInput.selectionStart = codeInput.selectionEnd = start + insert.length;
+        syncHighlight();
+      }
+    });
+
+    codeInput.addEventListener("input", syncHighlight);
+    codeInput.addEventListener("scroll", syncHighlight);
+    languageSelect.addEventListener("change", syncHighlight);
+    syncHighlight();
+  </script>
 </body>
 </html>

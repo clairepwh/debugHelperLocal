@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>資料來源｜程式錯誤類型分析與除錯輔助系統</title>
+  <link rel="stylesheet" href="/style.css?v=20260617">
+</head>
+<body>
+  <main class="page sources-page">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">Sources</p>
+        <h1>資料來源</h1>
+      </div>
+      <nav class="top-actions" aria-label="主要操作">
+        <a class="nav-link" href="/">回到分析頁</a>
+      </nav>
+    </header>
+
+    <section class="panel">
+      <h2>這個頁面怎麼分類</h2>
+      <p class="muted">
+        訓練資料來源指的是可用來建立或評估除錯模型的程式題目、程式碼、測資或評測資料集。
+      </p>
+    </section>
+
+    <section class="source-grid">
+      <article class="panel source-card">
+        <h2>訓練資料來源</h2>
+        <ul class="source-list">
+          <li>
+            <strong>Project CodeNet</strong>
+            <span>大型程式競賽資料集，包含多語言提交、題目敘述、測資與提交狀態，可用來建立「正確/錯誤程式」與錯誤類型資料。</span>
+            <a href="https://github.com/IBM/Project_CodeNet" target="_blank" rel="noreferrer">官方頁面</a>
+          </li>
+          <li>
+            <strong>APPS</strong>
+            <span>自然語言題目到程式解答的程式能力資料集，可用來補足英文題敘與演算法題型。</span>
+            <a href="https://github.com/hendrycks/apps" target="_blank" rel="noreferrer">官方頁面</a>
+          </li>
+          <li>
+            <strong>CodeContests</strong>
+            <span>競賽程式資料集，包含題目、測資，以及正確與錯誤的人類解答，適合做除錯與評估。</span>
+            <a href="https://github.com/google-deepmind/code_contests" target="_blank" rel="noreferrer">官方頁面</a>
+          </li>
+          <li>
+            <strong>HumanEval / EvalPlus</strong>
+            <span>程式生成與正確性評估資料，可用來做模型測試集，不建議直接混入訓練集。</span>
+            <a href="https://github.com/openai/human-eval" target="_blank" rel="noreferrer">HumanEval</a>
+            <a href="https://github.com/evalplus/evalplus" target="_blank" rel="noreferrer">EvalPlus</a>
+          </li>
+          <li>
+            <strong>CodeSearchNet</strong>
+            <span>自然語言註解與程式碼配對資料，可用來讓模型理解程式語意，但不直接等同除錯資料。</span>
+            <a href="https://github.com/github/CodeSearchNet" target="_blank" rel="noreferrer">官方頁面</a>
+          </li>
+        </ul>
+      </article>
+
+      <article class="panel source-card">
+        <h2>本系統自行產生的訓練資料</h2>
+        <ul class="source-list">
+          <li>
+            <strong>人工規則產生的合成資料</strong>
+            <span>包含 C++ / Python 初學常見錯誤，例如輸出格式、型別轉換、變數未宣告、索引越界、整數溢位、多筆測資、二分搜尋、BFS、前綴和等。</span>
+          </li>
+          <li>
+            <strong>使用者提交後補標資料</strong>
+            <span>使用者提交會先存成訓練候選資料；只有補上正確 target_output_json 並標記 approved_for_training = 1 後，才應匯出進入訓練。</span>
+          </li>
+        </ul>
+      </article>
+
+      <article class="panel source-card">
+        <h2>介面與 API 參考</h2>
+        <ul class="source-list">
+          <li>
+            <strong>CodeMirror / Monaco Editor</strong>
+            <span>作為程式輸入欄互動設計參考，例如語法高亮、Tab、縮排與行號概念。</span>
+            <a href="https://codemirror.net/" target="_blank" rel="noreferrer">CodeMirror</a>
+            <a href="https://microsoft.github.io/monaco-editor/" target="_blank" rel="noreferrer">Monaco Editor</a>
+          </li>
+          <li>
+            <strong>Google Gemini API</strong>
+            <span>使用者選擇 API key 模式時可呼叫的分析引擎之一，不列為訓練資料來源。</span>
+            <a href="https://ai.google.dev/api/generate-content" target="_blank" rel="noreferrer">官方文件</a>
+          </li>
+          <li>
+            <strong>Anthropic Claude Messages API</strong>
+            <span>使用者選擇 API key 模式時可呼叫的分析引擎之一，不列為訓練資料來源。</span>
+            <a href="https://docs.anthropic.com/en/api/messages" target="_blank" rel="noreferrer">官方文件</a>
+          </li>
+        </ul>
+      </article>
+    </section>
+
+    <p class="page-note">最後整理日期：$updated_at</p>
+  </main>
+</body>
+</html>

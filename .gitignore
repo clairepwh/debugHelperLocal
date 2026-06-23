@@ -1,3 +1,11 @@
 cases.db
 __pycache__/
 .venv/
+
+output/
+output_/
+*.bin
+*.pt
+
+*.xlsx
+*.csv

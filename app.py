@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import ssl
+import traceback
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -19,15 +20,25 @@ from urllib.parse import parse_qs
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE = BASE_DIR / "cases.db"
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
-AI_PROVIDER = os.environ.get("AI_PROVIDER", "local").lower()
-LOCAL_MODEL_URL = os.environ.get("LOCAL_MODEL_URL", "http://127.0.0.1:8000/analyze")
+SOURCES_TEMPLATE_PATH = BASE_DIR / "templates" / "sources.html"
+LOCAL_MODEL_URL = os.environ.get("LOCAL_MODEL_URL", "http://127.0.0.1:8001/analyze")
+LOCAL_MODEL_TIMEOUT = int(os.environ.get("LOCAL_MODEL_TIMEOUT", "180"))
 DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "debug-helper-local")
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
+
+
+def connect_db() -> sqlite3.Connection:
+    db = sqlite3.connect(DATABASE, timeout=5)
+    db.execute("PRAGMA busy_timeout = 5000")
+    db.execute("PRAGMA journal_mode = WAL")
+    return db
 
 
 def init_db() -> None:
-    with sqlite3.connect(DATABASE) as db:
+    with connect_db() as db:
         db.execute(
             """
             CREATE TABLE IF NOT EXISTS cases (
@@ -82,6 +93,18 @@ def detect_language(filename: str) -> str | None:
 
 def esc(value: object) -> str:
     return html.escape(str(value), quote=True)
+
+
+def render_inline_code(value: object) -> str:
+    text = str(value)
+    parts = re.split(r"(`[^`]+`)", text)
+    rendered = []
+    for part in parts:
+        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
+            rendered.append(f"<code>{esc(part[1:-1])}</code>")
+        else:
+            rendered.append(esc(part))
+    return "".join(rendered)
 
 
 def add_clue(
@@ -210,6 +233,39 @@ def collect_requirement_clues(language: str, code: str, requirement: str, clues:
 def collect_cpp_clues(code: str, error_message: str, requirement: str, clues: list[dict]) -> None:
     lower_error = error_message.lower()
     lower_code = code.lower()
+
+    if re.search(r"hello,\s+world", requirement, re.I) and re.search(r'cout\s*<<\s*"hello,"\s*<<', code):
+        add_clue(
+            clues,
+            "output_format",
+            '題目範例要求輸出 "hello, world"，但程式輸出 "hello," 後直接接上輸入字串。',
+            "逗號後少了一個空格，會使輸出變成 hello,world，與標準答案不完全相同。",
+            '把 `cout << "hello," << a << endl;` 改成 `cout << "hello, " << a << endl;`。',
+            96,
+            line_hint(code, r'cout\s*<<\s*"hello,"\s*<<'),
+        )
+
+    if re.search(r"\bvector\s*<", code) and not re.search(r"#\s*include\s*<vector>|#\s*include\s*<bits/stdc\+\+\.h>", code):
+        add_clue(
+            clues,
+            "cpp_undeclared_name",
+            "程式使用 vector，但沒有 include <vector> 或 <bits/stdc++.h>。",
+            "C++ 編譯時可能找不到 vector 型別，導致程式無法正確通過評測。",
+            "在檔案開頭加入 `#include <vector>`，或改用 `#include <bits/stdc++.h>`。",
+            91,
+            line_hint(code, r"\bvector\s*<"),
+        )
+
+    if re.search(r"\bn\b", code) and not re.search(r"\b(?:int|long long|size_t)\s+n\b", code):
+        add_clue(
+            clues,
+            "cpp_undeclared_name",
+            "程式使用變數 n，但沒有看到 n 的宣告。",
+            "像 `vector<int> v(n)` 或 `i < n` 需要先宣告並讀入 n，否則程式無法正確使用資料筆數。",
+            "在建立 vector 前加入 `int n; cin >> n;`，再依照 n 讀入資料。",
+            93,
+            line_hint(code, r"\bn\b"),
+        )
 
     if "expected ';'" in lower_error or "expected initializer" in lower_error:
         add_clue(
@@ -456,7 +512,7 @@ def normalize_ai_results(raw_items: object) -> list[dict]:
             continue
         results.append(
             {
-                "category": str(item.get("category") or "AI 分析"),
+                "category": "AI 分析" if str(item.get("category") or "") == "目前分析狀態" else str(item.get("category") or "AI 分析"),
                 "summary": str(item.get("summary") or item.get("reason") or "AI 已產生一項分析結果。"),
                 "suspicious_location": str(item.get("suspicious_location") or ""),
                 "reason": str(item.get("reason") or item.get("summary") or ""),
@@ -465,7 +521,38 @@ def normalize_ai_results(raw_items: object) -> list[dict]:
                 "confidence": max(1, min(int(item.get("confidence") or 50), 100)),
             }
         )
-    return results
+    return [item for item in results if not is_bad_ai_result(item)]
+
+
+def is_bad_ai_result(item: dict) -> bool:
+    text = " ".join(str(value) for value in item.values())
+    blocked_phrases = [
+        "模型尚未產生可用分析",
+        "本次提交已先存入資料庫",
+        "target_output_json",
+        "approved_for_training",
+        "請 AI 不要只給通用建議",
+        "直辖市",
+        "可尝试",
+        "尚未連接到測資",
+    ]
+    return any(phrase in text for phrase in blocked_phrases)
+
+
+def validate_model_results(prompt_data: dict, results: list[dict]) -> list[dict]:
+    if not results:
+        return []
+
+    source = f"{prompt_data.get('requirement', '')}\n{prompt_data.get('numbered_code', '')}".lower()
+    validated = []
+    for item in results:
+        text = f"{item.get('summary', '')}\n{item.get('reason', '')}\n{item.get('suggestion', '')}\n{item.get('test_case', '')}".lower()
+        code_already_sums = re.search(r"ans\s*\+=\s*v\s*\[\s*i\s*\]", source) and re.search(r"cout\s*<<\s*ans", source)
+        claims_no_sum = re.search(r"沒有總和|沒有加總|未加總|沒有累加|未累加|答案沒有總和", text)
+        if code_already_sums and claims_no_sum:
+            continue
+        validated.append(item)
+    return validated
 
 
 def user_facing_clue(clue: dict) -> dict | None:
@@ -474,7 +561,7 @@ def user_facing_clue(clue: dict) -> dict | None:
         return None
 
     suggestions = {
-        "output_format": "檢查程式是否多輸出提示文字或題目沒有要求的內容；Online Judge 通常只接受完全相同的輸出。",
+        "output_format": clue["check"],
         "multiple_cases": "確認題目是否有多筆測資；如果有，程式需要用迴圈讀到 EOF 或依照題目給定的筆數處理。",
         "decimal_format": "確認題目要求的小數位數與四捨五入方式，並使用固定格式輸出。",
         "complexity": "根據資料範圍估計時間複雜度；若資料量大，巢狀迴圈可能需要改成排序、雜湊表或前綴和等方法。",
@@ -488,7 +575,7 @@ def user_facing_clue(clue: dict) -> dict | None:
         "runtime_error": "檢查索引越界、除以零、遞迴終止條件和空資料。",
         "time_limit": "確認是無限迴圈還是演算法複雜度太高，並用最大資料範圍估算執行時間。",
         "cpp_syntax": "檢查錯誤行和前一行是否少分號、括號或宣告語法不完整。",
-        "cpp_undeclared_name": "檢查變數或函式是否拼錯、大小寫不同，或超出作用範圍。",
+        "cpp_undeclared_name": clue["check"],
         "cpp_type_error": "檢查運算、指定或函式呼叫的型別是否相容。",
         "python_syntax": "檢查錯誤行和前一行，特別是冒號、括號、引號和縮排。",
         "python_name_error": "檢查變數或函式是否在使用前已經定義。",
@@ -508,24 +595,26 @@ def user_facing_clue(clue: dict) -> dict | None:
 
 
 def fallback_from_clues(rule_clues: list[dict], message: str) -> list[dict]:
-    results = [
-        {
-            "category": "目前分析狀態",
-            "summary": "模型尚未產生可用分析，本次提交已先存入資料庫。",
-            "suspicious_location": "尚未由模型判斷",
-            "reason": message,
-            "suggestion": "這筆資料可以先作為訓練候選資料；之後請在資料庫補上正確的 target_output_json，再標記 approved_for_training = 1。",
-            "test_case": "若要補成高品質訓練資料，建議同時保留題目敘述、範例輸入輸出、實際輸出與標準答案差異。",
-            "confidence": 30,
-        }
-    ]
-
+    if message:
+        print(f"Model fallback: {message}")
     useful_clues = [
         item
         for item in (user_facing_clue(clue) for clue in rule_clues)
         if item is not None
     ]
-    return results + useful_clues[:2]
+    if useful_clues:
+        return useful_clues[:3]
+    return [
+        {
+            "category": "需要補充資訊",
+            "summary": "目前無法從模型取得可靠分析，先請你用題目需求與最小測資確認錯誤差異。",
+            "suspicious_location": "尚未定位",
+            "reason": "目前沒有足夠可靠的模型分析結果，因此先不把低品質推測顯示成正式建議。",
+            "suggestion": "補上題目完整敘述、範例輸入輸出、你的實際輸出與標準答案差異後再分析。",
+            "test_case": "先用最小輸入比對實際輸出與題目要求輸出是否完全一致。",
+            "confidence": 30,
+        }
+    ]
 
 
 def serialize_similar_cases(rows: list[sqlite3.Row]) -> list[dict]:
@@ -620,24 +709,48 @@ def build_model_prompt(prompt_data: dict) -> str:
         "rule_clues 只是可能線索，不一定正確；請把它當參考，不要直接照抄。\n"
         "請使用繁體中文，語氣清楚直接。不要執行程式，也不要聲稱你已實際測試。\n"
         "如果是 WA，不要回答「答案與標準答案不同」這種空話。\n"
+        "欄位值必須是合法 JSON 字串；不要直接貼含雙引號的原始程式碼，請改寫成行號或文字描述。\n"
+        "不要把 category 寫成「目前分析狀態」，這是系統保留給模型失敗時使用的分類。\n"
         "請只輸出 JSON，格式如下：\n"
         '{"results":[{"category":"...","summary":"...","suspicious_location":"...",'
         '"reason":"...","suggestion":"...","test_case":"...","confidence":80}]}\n\n'
         "除錯資料：\n"
         + json.dumps(prompt_data, ensure_ascii=False, indent=2)
+        + "\n\n答案：\n"
     )
 
 
 def parse_provider_response(data: object) -> list[dict]:
     if isinstance(data, dict):
         if "results" in data:
-            return normalize_ai_results(data.get("results"))
+            results = normalize_ai_results(data.get("results"))
+            if results:
+                return results
         if "output_text" in data:
-            try:
-                parsed = json.loads(str(data["output_text"]))
-                return normalize_ai_results(parsed.get("results"))
-            except (json.JSONDecodeError, AttributeError):
-                return []
+            parsed = extract_json_from_text(str(data["output_text"]))
+            results = normalize_ai_results(parsed.get("results"))
+            if results:
+                return results
+            return recover_json_like_results(str(data["output_text"]))
+    return []
+
+
+def recover_json_like_results(text: str) -> list[dict]:
+    field_order = ["category", "summary", "suspicious_location", "reason", "suggestion", "test_case"]
+    item: dict[str, object] = {}
+    for index, field in enumerate(field_order):
+        next_field = field_order[index + 1] if index + 1 < len(field_order) else "confidence"
+        match = re.search(rf'"{field}"\s*:\s*"(.*?)"\s*,\s*"{next_field}"', text, re.S)
+        if not match:
+            continue
+        value = match.group(1).replace('\\"', '"').strip()
+        item[field] = value
+
+    confidence_match = re.search(r'"confidence"\s*:\s*(\d+)', text)
+    item["confidence"] = int(confidence_match.group(1)) if confidence_match else 50
+
+    if item.get("category") and (item.get("summary") or item.get("reason")):
+        return normalize_ai_results([item])
     return []
 
 
@@ -700,14 +813,30 @@ def analyze_with_local_model(prompt_data: dict, rule_clues: list[dict]) -> list[
         "schema": result_schema(),
     }
     try:
-        data = post_json(LOCAL_MODEL_URL, payload)
-        results = parse_provider_response(data)
+        data = post_json(LOCAL_MODEL_URL, payload, timeout=LOCAL_MODEL_TIMEOUT)
+        results = validate_model_results(prompt_data, parse_provider_response(data))
         if results:
             return results
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, KeyError):
-        pass
+        raw_text = ""
+        if isinstance(data, dict):
+            raw_text = str(data.get("output_text") or data.get("raw_text") or "")
+        snippet = raw_text.strip().replace("\n", " ")
+        if len(snippet) > 220:
+            snippet = snippet[:220] + "..."
+        if snippet:
+            print(f"Local model unusable response: {snippet}")
+        return fallback_from_clues(rule_clues, "本地模型暫時沒有產生可靠分析。")
+    except urllib.error.HTTPError as exc:
+        print(f"Local model HTTP error: {http_error_message(exc)}")
+        return fallback_from_clues(rule_clues, "本地模型暫時無法連線。")
+    except urllib.error.URLError as exc:
+        print(f"Local model connection error: {exc.reason}; url={LOCAL_MODEL_URL}")
+        return fallback_from_clues(rule_clues, "本地模型暫時無法連線。")
+    except (TimeoutError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        print(f"Local model parse error: {exc.__class__.__name__}")
+        return fallback_from_clues(rule_clues, "本地模型暫時沒有產生可靠分析。")
 
-    return fallback_from_clues(rule_clues, "本地模型服務尚未啟動或回傳格式不正確，因此目前只完成資料收集與規則初篩。")
+    return fallback_from_clues(rule_clues, "本地模型暫時沒有產生可靠分析。")
 
 
 def extract_gemini_text(data: dict) -> str:
@@ -723,12 +852,13 @@ def extract_gemini_text(data: dict) -> str:
     )
 
 
-def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict]) -> list[dict]:
-    api_key = os.environ.get("GEMINI_API_KEY")
+def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict], api_key: str = "", model_name: str = "") -> list[dict]:
+    api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
-        return fallback_from_clues(rule_clues, "Gemini 版本尚未設定 API key，因此目前只完成資料收集與規則初篩。")
+        return fallback_from_clues(rule_clues, "Gemini API key is missing.")
 
-    url = f"{GEMINI_API_URL}/{GEMINI_MODEL}:generateContent?key={api_key}"
+    model_name = model_name.strip() or GEMINI_MODEL
+    url = f"{GEMINI_API_URL}/{model_name}:generateContent?key={api_key}"
     payload = {
         "contents": [
             {
@@ -749,20 +879,71 @@ def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict]) -> list[dict]
         parsed = extract_json_from_text(raw_text)
         results = normalize_ai_results(parsed.get("results"))
         if results:
-            return results
+            return validate_model_results(prompt_data, results)
         snippet = raw_text.strip().replace("\n", " ")
         if len(snippet) > 220:
             snippet = snippet[:220] + "..."
         if snippet:
-            return fallback_from_clues(rule_clues, f"Gemini 有回覆，但格式不是 results JSON。回覆開頭：{snippet}")
+            return fallback_from_clues(rule_clues, f"Gemini unusable response: {snippet}")
     except urllib.error.HTTPError as exc:
-        return fallback_from_clues(rule_clues, f"Gemini API 呼叫失敗：{http_error_message(exc)}")
+        return fallback_from_clues(rule_clues, f"Gemini API error: {http_error_message(exc)}")
     except urllib.error.URLError as exc:
-        return fallback_from_clues(rule_clues, f"Gemini 連線失敗：{exc.reason}")
+        return fallback_from_clues(rule_clues, f"Gemini connection error: {exc.reason}")
     except (TimeoutError, json.JSONDecodeError, ValueError, KeyError) as exc:
-        return fallback_from_clues(rule_clues, f"Gemini 回覆解析失敗：{exc.__class__.__name__}")
+        return fallback_from_clues(rule_clues, f"Gemini parse error: {exc.__class__.__name__}")
 
-    return fallback_from_clues(rule_clues, "Gemini 沒有回傳文字內容，因此目前只完成資料收集與規則初篩。")
+    return fallback_from_clues(rule_clues, "Gemini returned no text.")
+
+
+def extract_claude_text(data: dict) -> str:
+    return "\n".join(
+        item.get("text", "")
+        for item in data.get("content", [])
+        if isinstance(item, dict) and item.get("type") == "text"
+    )
+
+
+def analyze_with_claude(prompt_data: dict, rule_clues: list[dict], api_key: str = "", model_name: str = "") -> list[dict]:
+    api_key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        return fallback_from_clues(rule_clues, "Claude API key is missing.")
+
+    payload = {
+        "model": model_name.strip() or CLAUDE_MODEL,
+        "max_tokens": 900,
+        "temperature": 0.2,
+        "messages": [
+            {
+                "role": "user",
+                "content": build_model_prompt(prompt_data),
+            }
+        ],
+    }
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+
+    try:
+        data = post_json(CLAUDE_API_URL, payload, headers=headers, timeout=60)
+        raw_text = extract_claude_text(data)
+        parsed = extract_json_from_text(raw_text)
+        results = normalize_ai_results(parsed.get("results"))
+        if results:
+            return validate_model_results(prompt_data, results)
+        snippet = raw_text.strip().replace("\n", " ")
+        if len(snippet) > 220:
+            snippet = snippet[:220] + "..."
+        if snippet:
+            return fallback_from_clues(rule_clues, f"Claude unusable response: {snippet}")
+    except urllib.error.HTTPError as exc:
+        return fallback_from_clues(rule_clues, f"Claude API error: {http_error_message(exc)}")
+    except urllib.error.URLError as exc:
+        return fallback_from_clues(rule_clues, f"Claude connection error: {exc.reason}")
+    except (TimeoutError, json.JSONDecodeError, ValueError, KeyError) as exc:
+        return fallback_from_clues(rule_clues, f"Claude parse error: {exc.__class__.__name__}")
+
+    return fallback_from_clues(rule_clues, "Claude returned no text.")
 
 
 def analyze_with_ai(
@@ -772,6 +953,10 @@ def analyze_with_ai(
     requirement: str,
     rule_clues: list[dict],
     similar_cases: list[sqlite3.Row],
+    model_source: str = "local",
+    api_provider: str = "gemini",
+    api_key: str = "",
+    api_model: str = "",
 ) -> list[dict]:
     prompt_data = build_ai_payload(
         language,
@@ -782,15 +967,31 @@ def analyze_with_ai(
         similar_cases,
     )
 
-    if AI_PROVIDER == "local":
+    model_source = (model_source or "local").lower()
+    api_provider = (api_provider or "gemini").lower()
+
+    if model_source == "local":
         return analyze_with_local_model(prompt_data, rule_clues)
-    if AI_PROVIDER == "gemini":
-        return analyze_with_gemini(prompt_data, rule_clues)
+    if model_source == "api":
+        if api_provider == "gemini":
+            return analyze_with_gemini(prompt_data, rule_clues, api_key=api_key, model_name=api_model)
+        if api_provider == "claude":
+            return analyze_with_claude(prompt_data, rule_clues, api_key=api_key, model_name=api_model)
+        return fallback_from_clues(rule_clues, f"Unknown API provider: {api_provider}")
 
-    return fallback_from_clues(rule_clues, f"AI_PROVIDER={AI_PROVIDER} 無法辨識；目前支援 local 或 gemini。")
+    return fallback_from_clues(rule_clues, f"Unknown model source: {model_source}")
 
 
-def analyze_code(language: str, code: str, error_message: str, requirement: str) -> list[dict]:
+def analyze_code(
+    language: str,
+    code: str,
+    error_message: str,
+    requirement: str,
+    model_source: str = "local",
+    api_provider: str = "gemini",
+    api_key: str = "",
+    api_model: str = "",
+) -> list[dict]:
     rule_clues = collect_rule_clues(language, code, error_message, requirement)
     similar_cases = find_similar_cases(error_message, requirement, code)
 
@@ -801,6 +1002,10 @@ def analyze_code(language: str, code: str, error_message: str, requirement: str)
         requirement=requirement,
         rule_clues=rule_clues,
         similar_cases=similar_cases,
+        model_source=model_source,
+        api_provider=api_provider,
+        api_key=api_key,
+        api_model=api_model,
     )
 
 
@@ -824,7 +1029,7 @@ def save_case(filename: str, language: str, requirement: str, code: str, error_m
     has_model_output = results[0].get("category") != "目前分析狀態"
     model_output_json = json.dumps({"results": results}, ensure_ascii=False) if has_model_output else ""
 
-    with sqlite3.connect(DATABASE) as db:
+    with connect_db() as db:
         db.execute(
             """
             INSERT INTO cases (
@@ -851,7 +1056,7 @@ def save_case(filename: str, language: str, requirement: str, code: str, error_m
 
 
 def find_similar_cases(error_message: str, requirement: str, code: str) -> list[sqlite3.Row]:
-    with sqlite3.connect(DATABASE) as db:
+    with connect_db() as db:
         db.row_factory = sqlite3.Row
         rows = db.execute(
             """
@@ -874,16 +1079,19 @@ def find_similar_cases(error_message: str, requirement: str, code: str) -> list[
 
 
 def recent_cases() -> list[sqlite3.Row]:
-    with sqlite3.connect(DATABASE) as db:
-        db.row_factory = sqlite3.Row
-        return db.execute(
-            """
-            SELECT created_at, filename, language, status, categories
-            FROM cases
-            ORDER BY id DESC
-            LIMIT 8
-            """
-        ).fetchall()
+    try:
+        with connect_db() as db:
+            db.row_factory = sqlite3.Row
+            return db.execute(
+                """
+                SELECT created_at, filename, language, status, categories
+                FROM cases
+                ORDER BY id DESC
+                LIMIT 8
+                """
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
 
 
 def parse_multipart(body: bytes, content_type: str) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
@@ -926,11 +1134,11 @@ def build_results_html(results: list[dict]) -> str:
             <h3>{esc(item["category"])}</h3>
             <span>{esc(item["confidence"])}%</span>
           </div>
-          <p><strong>重點摘要：</strong>{esc(item.get("summary", ""))}</p>
-          <p><strong>可疑位置：</strong>{esc(item.get("suspicious_location", "") or "AI 未指定明確行數")}</p>
-          <p><strong>判斷原因：</strong>{esc(item.get("reason", ""))}</p>
-          <p><strong>建議修改：</strong>{esc(item.get("suggestion", ""))}</p>
-          <p><strong>測試方法：</strong>{esc(item.get("test_case", ""))}</p>
+          <p><strong>重點摘要：</strong>{render_inline_code(item.get("summary", ""))}</p>
+          <p><strong>可疑位置：</strong>{render_inline_code(item.get("suspicious_location", "") or "AI 未指定明確行數")}</p>
+          <p><strong>判斷原因：</strong>{render_inline_code(item.get("reason", ""))}</p>
+          <p><strong>建議修改：</strong>{render_inline_code(item.get("suggestion", ""))}</p>
+          <p><strong>測試方法：</strong>{render_inline_code(item.get("test_case", ""))}</p>
         </article>
         """
         for item in results
@@ -994,9 +1202,20 @@ def render_page(
     language: str = "",
     results: list[dict] | None = None,
     similar_cases: list[sqlite3.Row] | None = None,
+    form_state: dict | None = None,
 ) -> bytes:
     template = Template(TEMPLATE_PATH.read_text(encoding="utf-8"))
     has_result = results is not None
+    state = {
+        "code_language": "C++",
+        "code_text": "",
+        "error_message": "",
+        "requirement": "",
+        "model_source": "local",
+        "api_provider": "gemini",
+        "api_model": "",
+        **(form_state or {}),
+    }
 
     result_html = '<div class="empty"><p>分析結果會顯示在這裡。</p></div>'
     if has_result:
@@ -1013,8 +1232,23 @@ def render_page(
         error_html=f'<div class="alert">{esc(error)}</div>' if error else "",
         result_html=result_html,
         recent_html=build_recent_html(),
+        code_text=esc(state["code_text"]),
+        error_message=esc(state["error_message"]),
+        requirement=esc(state["requirement"]),
+        cpp_selected="selected" if state["code_language"] == "C++" else "",
+        python_selected="selected" if state["code_language"] == "Python" else "",
+        local_checked="checked" if state["model_source"] == "local" else "",
+        api_checked="checked" if state["model_source"] == "api" else "",
+        gemini_selected="selected" if state["api_provider"] == "gemini" else "",
+        claude_selected="selected" if state["api_provider"] == "claude" else "",
+        api_model=esc(state["api_model"]),
     )
     return page.encode("utf-8")
+
+
+def render_sources_page() -> bytes:
+    template = Template(SOURCES_TEMPLATE_PATH.read_text(encoding="utf-8"))
+    return template.safe_substitute(updated_at=datetime.now().strftime("%Y-%m-%d")).encode("utf-8")
 
 
 class DebugHelperHandler(BaseHTTPRequestHandler):
@@ -1026,50 +1260,100 @@ class DebugHelperHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def do_GET(self) -> None:
-        if self.path == "/style.css":
-            self.send_bytes((BASE_DIR / "static" / "style.css").read_bytes(), "text/css; charset=utf-8")
-            return
-        self.send_bytes(render_page())
+        try:
+            path = self.path.split("?", 1)[0]
+            if path == "/style.css":
+                self.send_bytes((BASE_DIR / "static" / "style.css").read_bytes(), "text/css; charset=utf-8")
+                return
+            if path == "/sources":
+                self.send_bytes(render_sources_page())
+                return
+            self.send_bytes(render_page())
+        except Exception:
+            traceback.print_exc()
+            self.send_bytes(render_page(error="頁面暫時無法載入，請稍後再試。"))
 
     def do_POST(self) -> None:
-        length = int(self.headers.get("Content-Length", "0"))
-        content_type = self.headers.get("Content-Type", "")
-        body = self.rfile.read(length)
-
-        if "multipart/form-data" in content_type:
-            fields, files = parse_multipart(body, content_type)
-        else:
-            parsed = parse_qs(body.decode("utf-8", errors="replace"))
-            fields = {key: values[0] for key, values in parsed.items()}
-            files = {}
-
-        file_info = files.get("code_file")
-        error_message = fields.get("error_message", "").strip()
-        requirement = fields.get("requirement", "").strip()
-
-        if not file_info or not file_info[0]:
-            self.send_bytes(render_page(error="請上傳 .cpp 或 .py 程式碼檔案。"))
-            return
-
-        filename, raw_code = file_info
-        language = detect_language(filename)
-        if language is None:
-            self.send_bytes(render_page(error="檔案格式不符合規定，請上傳 .cpp 或 .py 檔案。"))
-            return
-
-        if not error_message:
-            self.send_bytes(render_page(error="請輸入錯誤訊息或 Online Judge 結果。"))
-            return
-
         try:
-            code = raw_code.decode("utf-8")
-        except UnicodeDecodeError:
-            code = raw_code.decode("big5", errors="replace")
+            length = int(self.headers.get("Content-Length", "0"))
+            content_type = self.headers.get("Content-Type", "")
+            body = self.rfile.read(length)
 
-        results = analyze_code(language, code, error_message, requirement)
-        similar_cases = find_similar_cases(error_message, requirement, code)
-        save_case(filename, language, requirement, code, error_message, results)
-        self.send_bytes(render_page(filename=filename, language=language, results=results, similar_cases=similar_cases))
+            if "multipart/form-data" in content_type:
+                fields, files = parse_multipart(body, content_type)
+            else:
+                parsed = parse_qs(body.decode("utf-8", errors="replace"))
+                fields = {key: values[0] for key, values in parsed.items()}
+                files = {}
+
+            file_info = files.get("code_file")
+            error_message = fields.get("error_message", "").strip()
+            requirement = fields.get("requirement", "").strip()
+            code_text = fields.get("code_text", "")
+            selected_language = fields.get("code_language", "").strip()
+            model_source = fields.get("model_source", "local").strip() or "local"
+            api_provider = fields.get("api_provider", "gemini").strip() or "gemini"
+            api_key = fields.get("api_key", "").strip()
+            api_model = fields.get("api_model", "").strip()
+            form_state = {
+                "code_language": selected_language if selected_language in {"C++", "Python"} else "C++",
+                "code_text": code_text,
+                "error_message": error_message,
+                "requirement": requirement,
+                "model_source": model_source,
+                "api_provider": api_provider,
+                "api_model": api_model,
+            }
+
+            if file_info and file_info[0]:
+                filename, raw_code = file_info
+                language = detect_language(filename)
+                if language is None:
+                    self.send_bytes(render_page(error="檔案格式不符合規定，請上傳 .cpp 或 .py 檔案。", form_state=form_state))
+                    return
+                try:
+                    code = raw_code.decode("utf-8")
+                except UnicodeDecodeError:
+                    code = raw_code.decode("big5", errors="replace")
+                form_state["code_language"] = language
+            else:
+                if not code_text.strip():
+                    self.send_bytes(render_page(error="請上傳 .cpp / .py 檔案，或直接貼上程式碼。", form_state=form_state))
+                    return
+                if selected_language not in {"C++", "Python"}:
+                    self.send_bytes(render_page(error="直接輸入程式碼時，請選擇 C++ 或 Python。", form_state=form_state))
+                    return
+                language = selected_language
+                filename = "pasted.cpp" if language == "C++" else "pasted.py"
+                code = code_text
+
+            if not error_message:
+                self.send_bytes(render_page(error="請輸入錯誤訊息或 Online Judge 結果。", form_state=form_state))
+                return
+
+            if model_source not in {"local", "api"}:
+                self.send_bytes(render_page(error="請選擇有效的模型來源。", form_state=form_state))
+                return
+            if model_source == "api" and api_provider not in {"gemini", "claude"}:
+                self.send_bytes(render_page(error="請選擇有效的 API 供應商。", form_state=form_state))
+                return
+
+            results = analyze_code(
+                language,
+                code,
+                error_message,
+                requirement,
+                model_source=model_source,
+                api_provider=api_provider,
+                api_key=api_key,
+                api_model=api_model,
+            )
+            similar_cases = find_similar_cases(error_message, requirement, code)
+            save_case(filename, language, requirement, code, error_message, results)
+            self.send_bytes(render_page(filename=filename, language=language, results=results, similar_cases=similar_cases, form_state=form_state))
+        except Exception:
+            traceback.print_exc()
+            self.send_bytes(render_page(error="分析暫時失敗，請確認輸入資料後再試一次。"))
 
 
 def main() -> None:
