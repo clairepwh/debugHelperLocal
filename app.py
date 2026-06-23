@@ -6,6 +6,7 @@ import os
 import re
 import sqlite3
 import ssl
+import certifi
 import traceback
 import urllib.error
 import urllib.request
@@ -18,9 +19,14 @@ from urllib.parse import parse_qs
 
 
 BASE_DIR = Path(__file__).resolve().parent
+
 DATABASE = Path(os.environ.get("DATABASE_PATH", str(BASE_DIR / "cases.db")))
+
 TEMPLATE_PATH = BASE_DIR / "templates" / "index.html"
 SOURCES_TEMPLATE_PATH = BASE_DIR / "templates" / "sources.html"
+
+DEFAULT_AI_PROVIDER = os.environ.get("AI_PROVIDER", "local").strip().lower()
+
 LOCAL_MODEL_URL = (
     os.environ.get("LOCAL_MODEL_URL")
     or os.environ.get("MODEL_API_URL")
@@ -28,11 +34,12 @@ LOCAL_MODEL_URL = (
 )
 LOCAL_MODEL_TIMEOUT = int(os.environ.get("LOCAL_MODEL_TIMEOUT", "180"))
 DEFAULT_AI_MODEL = os.environ.get("AI_MODEL", "debug-helper-local")
-GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
-CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+DEFAULT_GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+
+CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
+DEFAULT_CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-3-5-haiku-latest")
 
 def connect_db() -> sqlite3.Connection:
     db = sqlite3.connect(DATABASE, timeout=5)
@@ -505,6 +512,25 @@ def collect_rule_clues(language: str, code: str, error_message: str, requirement
 
     return dedupe_clues(clues)
 
+def normalize_provider(value: str) -> str:
+    provider = (value or "").strip().lower()
+
+    aliases = {
+        "local": "local",
+        "本地模型": "local",
+        "gemini": "gemini",
+        "google": "gemini",
+        "google gemini": "gemini",
+        "claude": "claude",
+        "anthropic": "claude",
+        "rule": "rule",
+        "rules": "rule",
+        "rule_based": "rule",
+        "規則": "rule",
+        "只用規則": "rule",
+    }
+
+    return aliases.get(provider, DEFAULT_AI_PROVIDER)
 
 def normalize_ai_results(raw_items: object) -> list[dict]:
     if not isinstance(raw_items, list):
@@ -598,24 +624,56 @@ def user_facing_clue(clue: dict) -> dict | None:
     }
 
 
-def fallback_from_clues(rule_clues: list[dict], message: str) -> list[dict]:
-    if message:
-        print(f"Model fallback: {message}")
+DEBUG_AI = os.environ.get("DEBUG_AI", "1") != "0"
+
+
+def log_ai_debug(message: str, **kwargs) -> None:
+    if not DEBUG_AI:
+        return
+
+    safe_parts = []
+
+    for key, value in kwargs.items():
+        if key.lower() in {"api_key", "key", "token", "password"}:
+            continue
+
+        text = str(value)
+        if len(text) > 500:
+            text = text[:500] + "..."
+
+        safe_parts.append(f"{key}={text}")
+
+    if safe_parts:
+        print("[AI DEBUG]", message, "|", " ".join(safe_parts))
+    else:
+        print("[AI DEBUG]", message)
+
+
+def fallback_from_clues(
+    rule_clues: list[dict],
+    public_message: str = "目前線索不足，請補充題目需求、最小測資、實際輸出與正確輸出後再分析。",
+    debug_message: str = "",
+) -> list[dict]:
+    if debug_message:
+        log_ai_debug(debug_message)
+
     useful_clues = [
         item
         for item in (user_facing_clue(clue) for clue in rule_clues)
         if item is not None
     ]
+
     if useful_clues:
         return useful_clues[:3]
+
     return [
         {
             "category": "需要補充資訊",
-            "summary": "目前無法從模型取得可靠分析，先請你用題目需求與最小測資確認錯誤差異。",
+            "summary": public_message,
             "suspicious_location": "尚未定位",
-            "reason": "目前沒有足夠可靠的模型分析結果，因此先不把低品質推測顯示成正式建議。",
-            "suggestion": "補上題目完整敘述、範例輸入輸出、你的實際輸出與標準答案差異後再分析。",
-            "test_case": "先用最小輸入比對實際輸出與題目要求輸出是否完全一致。",
+            "reason": "目前輸入內容不足以可靠定位具體錯誤位置。",
+            "suggestion": "請補上題目完整敘述、範例輸入輸出、你的實際輸出與標準答案差異。",
+            "test_case": "先使用一組最小輸入，比對實際輸出與題目要求輸出是否完全一致。",
             "confidence": 30,
         }
     ]
@@ -785,15 +843,38 @@ def ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
-def post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 60) -> dict:
+SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
+
+
+def post_json(
+    url: str,
+    payload: dict,
+    timeout: int = 30,
+    headers: dict | None = None,
+) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+
+    request_headers = {
+        "Content-Type": "application/json",
+    }
+
+    if headers:
+        request_headers.update(headers)
+
     request = urllib.request.Request(
         url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", **(headers or {})},
+        data=body,
+        headers=request_headers,
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout, context=ssl_context()) as response:
-        return json.loads(response.read().decode("utf-8"))
+
+    with urllib.request.urlopen(
+        request,
+        timeout=timeout,
+        context=SSL_CONTEXT,
+    ) as response:
+        text = response.read().decode("utf-8")
+        return json.loads(text)
 
 
 def http_error_message(error: urllib.error.HTTPError) -> str:
@@ -854,13 +935,30 @@ def extract_gemini_text(data: dict) -> str:
     )
 
 
-def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict], api_key: str = "", model_name: str = "") -> list[dict]:
-    api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-    if not api_key:
-        return fallback_from_clues(rule_clues, "Gemini API key is missing.")
+def analyze_with_gemini(
+    prompt_data: dict,
+    rule_clues: list[dict],
+    api_key: str = "",
+    model_name: str = "",
+) -> list[dict]:
+    api_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+    model_name = (model_name or DEFAULT_GEMINI_MODEL).strip()
 
-    model_name = model_name.strip() or GEMINI_MODEL
+    log_ai_debug(
+        "Gemini request prepared",
+        model_name=model_name,
+        api_key_len=len(api_key),
+    )
+
+    if not api_key:
+        return fallback_from_clues(
+            rule_clues,
+            public_message="目前無法取得 AI 分析結果，已先依照規則與輸入內容提供初步判斷。",
+            debug_message="Gemini selected but api_key is empty",
+        )
+
     url = f"{GEMINI_API_URL}/{model_name}:generateContent?key={api_key}"
+
     payload = {
         "contents": [
             {
@@ -878,24 +976,46 @@ def analyze_with_gemini(prompt_data: dict, rule_clues: list[dict], api_key: str 
     try:
         data = post_json(url, payload, timeout=60)
         raw_text = extract_gemini_text(data)
+
+        log_ai_debug(
+            "Gemini raw response",
+            raw_text_head=raw_text[:300].replace("\n", " "),
+        )
+
         parsed = extract_json_from_text(raw_text)
         results = normalize_ai_results(parsed.get("results"))
+
         if results:
-            return validate_model_results(prompt_data, results)
-        snippet = raw_text.strip().replace("\n", " ")
-        if len(snippet) > 220:
-            snippet = snippet[:220] + "..."
-        if snippet:
-            return fallback_from_clues(rule_clues, f"Gemini unusable response: {snippet}")
+            return results
+
+        return fallback_from_clues(
+            rule_clues,
+            public_message="目前無法取得穩定的 AI 分析結果，已先依照規則與輸入內容提供初步判斷。",
+            debug_message="Gemini returned text but no valid results JSON",
+        )
+
     except urllib.error.HTTPError as exc:
-        return fallback_from_clues(rule_clues, f"Gemini API error: {http_error_message(exc)}")
+        error_text = http_error_message(exc)
+
+        return fallback_from_clues(
+            rule_clues,
+            public_message="目前無法取得 AI 分析結果，已先依照規則與輸入內容提供初步判斷。",
+            debug_message=f"Gemini HTTPError: {error_text}",
+        )
+
     except urllib.error.URLError as exc:
-        return fallback_from_clues(rule_clues, f"Gemini connection error: {exc.reason}")
+        return fallback_from_clues(
+            rule_clues,
+            public_message="目前無法取得 AI 分析結果，已先依照規則與輸入內容提供初步判斷。",
+            debug_message=f"Gemini URLError: {exc.reason}",
+        )
+
     except (TimeoutError, json.JSONDecodeError, ValueError, KeyError) as exc:
-        return fallback_from_clues(rule_clues, f"Gemini parse error: {exc.__class__.__name__}")
-
-    return fallback_from_clues(rule_clues, "Gemini returned no text.")
-
+        return fallback_from_clues(
+            rule_clues,
+            public_message="目前無法取得穩定的 AI 分析結果，已先依照規則與輸入內容提供初步判斷。",
+            debug_message=f"Gemini parse error: {exc.__class__.__name__}: {exc}",
+        )
 
 def extract_claude_text(data: dict) -> str:
     return "\n".join(
@@ -911,7 +1031,7 @@ def analyze_with_claude(prompt_data: dict, rule_clues: list[dict], api_key: str 
         return fallback_from_clues(rule_clues, "Claude API key is missing.")
 
     payload = {
-        "model": model_name.strip() or CLAUDE_MODEL,
+        "model": model_name.strip() or DEFAULT_CLAUDE_MODEL,
         "max_tokens": 900,
         "temperature": 0.2,
         "messages": [
